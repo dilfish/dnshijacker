@@ -1,0 +1,554 @@
+# DNS Hijacker API 文档
+
+本文档描述了 DNSHijacker 的 HTTP API 端点，用于管理 DNS 记录（CRUD 操作）。
+
+## 概述
+
+当使用 `-hijack` 标志启动服务器时，会自动启用 HTTP API。API 端点为 `/api/records`，支持以下操作：
+
+- **GET** - 查询 DNS 记录
+- **POST** - 添加 DNS 记录
+- **PUT** - 覆盖 DNS 记录
+- **DELETE** - 删除 DNS 记录
+
+## 启动服务器
+
+```bash
+./dnshijacker -hijack
+```
+
+服务器会在 `http://localhost:8080` 启动，API 端点为 `http://localhost:8080/api/records`。
+
+## API 响应格式
+
+所有 API 响应都是 JSON 格式，包含以下字段：
+
+```json
+{
+  "success": true/false,
+  "message": "操作结果描述",
+  "data": {}  // 可选，包含返回的数据
+}
+```
+
+## 1. 查询记录 (GET)
+
+### 查询所有记录
+
+**请求**：
+```bash
+GET /api/records
+```
+
+**cURL 示例**：
+```bash
+curl -X GET "http://localhost:8080/api/records"
+```
+
+**响应示例**：
+```json
+{
+  "success": true,
+  "message": "Retrieved 3 records",
+  "data": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    },
+    {
+      "name": "www.example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.2"]
+    },
+    {
+      "name": "api.example.com",
+      "type": "A",
+      "ttl": 600,
+      "values": ["192.168.1.10", "192.168.1.11"]
+    }
+  ]
+}
+```
+
+### 查询特定记录
+
+**请求**：
+```bash
+GET /api/records?name=example.com&type=A
+```
+
+**参数**：
+- `name` (必须) - 域名
+- `type` (必须) - DNS 记录类型 (A, AAAA, CNAME, TXT, MX)
+
+**cURL 示例**：
+```bash
+curl -X GET "http://localhost:8080/api/records?name=example.com&type=A"
+```
+
+**响应示例** (成功)：
+```json
+{
+  "success": true,
+  "message": "Records retrieved successfully",
+  "data": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    }
+  ]
+}
+```
+
+**响应示例** (未找到)：
+```json
+{
+  "success": false,
+  "message": "No record found for example.com A"
+}
+```
+
+## 2. 添加记录 (POST)
+
+**请求**：
+```bash
+POST /api/records
+Content-Type: application/json
+
+{
+  "name": "newhost.example.com",
+  "type": "A",
+  "ttl": 300,
+  "values": ["192.168.1.100"]
+}
+```
+
+**请求体参数**：
+- `name` (必须) - 域名
+- `type` (必须) - DNS 记录类型
+- `ttl` (可选) - 生存时间，默认 300 秒
+- `values` (必须) - 值数组
+
+**cURL 示例**：
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "newhost.example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.100"]
+  }'
+```
+
+**响应示例** (成功)：
+```json
+{
+  "success": true,
+  "message": "Record added successfully",
+  "data": {
+    "name": "newhost.example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.100"]
+  }
+}
+```
+
+状态码: `201 Created`
+
+**响应示例** (错误)：
+```json
+{
+  "success": false,
+  "message": "'values' array must not be empty"
+}
+```
+
+状态码: `400 Bad Request`
+
+## 3. 覆盖记录 (PUT)
+
+**请求**：
+```bash
+PUT /api/records
+Content-Type: application/json
+
+{
+  "name": "example.com",
+  "type": "A",
+  "ttl": 600,
+  "values": ["192.168.1.200", "192.168.1.201"]
+}
+```
+
+**说明**：
+PUT 会先删除旧记录，再添加新记录。如果记录不存在，会创建新记录。
+
+**cURL 示例**：
+```bash
+curl -X PUT "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "example.com",
+    "type": "A",
+    "ttl": 600,
+    "values": ["192.168.1.200", "192.168.1.201"]
+  }'
+```
+
+**响应示例**：
+```json
+{
+  "success": true,
+  "message": "Record replaced successfully",
+  "data": {
+    "name": "example.com",
+    "type": "A",
+    "ttl": 600,
+    "values": ["192.168.1.200", "192.168.1.201"]
+  }
+}
+```
+
+状态码: `200 OK`
+
+## 4. 删除记录 (DELETE)
+
+**请求**：
+```bash
+DELETE /api/records?name=example.com&type=A
+```
+
+**参数**：
+- `name` (必须) - 域名
+- `type` (必须) - DNS 记录类型
+
+**cURL 示例**：
+```bash
+curl -X DELETE "http://localhost:8080/api/records?name=example.com&type=A"
+```
+
+**响应示例** (成功)：
+```json
+{
+  "success": true,
+  "message": "Record deleted successfully: example.com A"
+}
+```
+
+状态码: `200 OK`
+
+**响应示例** (未找到)：
+```json
+{
+  "success": false,
+  "message": "Record not found: example.com A"
+}
+```
+
+状态码: `404 Not Found`
+
+## 支持的记录类型
+
+### A 记录 (IPv4)
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.1"]
+  }'
+```
+
+### AAAA 记录 (IPv6)
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "example.com",
+    "type": "AAAA",
+    "ttl": 300,
+    "values": ["2001:db8::1"]
+  }'
+```
+
+### CNAME 记录 (别名)
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "alias.example.com",
+    "type": "CNAME",
+    "ttl": 300,
+    "values": ["example.com"]
+  }'
+```
+
+### TXT 记录
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "example.com",
+    "type": "TXT",
+    "ttl": 300,
+    "values": ["v=spf1 include:_spf.example.com ~all"]
+  }'
+```
+
+### MX 记录 (邮件交换)
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "example.com",
+    "type": "MX",
+    "ttl": 300,
+    "values": ["10 mail.example.com", "20 mail2.example.com"]
+  }'
+```
+
+## 完整工作流程示例
+
+### 1. 列出所有记录
+
+```bash
+curl "http://localhost:8080/api/records"
+```
+
+### 2. 添加新 A 记录
+
+```bash
+curl -X POST "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "dev.example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.50"]
+  }'
+```
+
+### 3. 查询特定记录
+
+```bash
+curl "http://localhost:8080/api/records?name=dev.example.com&type=A"
+```
+
+### 4. 更新记录 (更改 IP)
+
+```bash
+curl -X PUT "http://localhost:8080/api/records" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "dev.example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.51"]
+  }'
+```
+
+### 5. 删除记录
+
+```bash
+curl -X DELETE "http://localhost:8080/api/records?name=dev.example.com&type=A"
+```
+
+## Python 示例
+
+```python
+#!/usr/bin/env python3
+import requests
+import json
+
+API_URL = "http://localhost:8080/api/records"
+
+# 1. 列出所有记录
+response = requests.get(API_URL)
+print("All records:", response.json())
+
+# 2. 添加新记录
+new_record = {
+    "name": "api.example.com",
+    "type": "A",
+    "ttl": 300,
+    "values": ["192.168.1.100"]
+}
+response = requests.post(API_URL, json=new_record)
+print("Added record:", response.json())
+
+# 3. 查询特定记录
+response = requests.get(API_URL, params={"name": "api.example.com", "type": "A"})
+print("Query result:", response.json())
+
+# 4. 更新记录
+update_record = {
+    "name": "api.example.com",
+    "type": "A",
+    "ttl": 600,
+    "values": ["192.168.1.101", "192.168.1.102"]
+}
+response = requests.put(API_URL, json=update_record)
+print("Updated record:", response.json())
+
+# 5. 删除记录
+response = requests.delete(API_URL, params={"name": "api.example.com", "type": "A"})
+print("Deleted record:", response.json())
+```
+
+## Node.js/JavaScript 示例
+
+```javascript
+const API_URL = "http://localhost:8080/api/records";
+
+// 1. 列出所有记录
+fetch(API_URL)
+  .then(r => r.json())
+  .then(data => console.log("All records:", data));
+
+// 2. 添加新记录
+const newRecord = {
+  name: "api.example.com",
+  type: "A",
+  ttl: 300,
+  values: ["192.168.1.100"]
+};
+
+fetch(API_URL, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(newRecord)
+})
+  .then(r => r.json())
+  .then(data => console.log("Added:", data));
+
+// 3. 查询特定记录
+fetch(API_URL + "?name=api.example.com&type=A")
+  .then(r => r.json())
+  .then(data => console.log("Query:", data));
+
+// 4. 更新记录
+const updateRecord = {
+  name: "api.example.com",
+  type: "A",
+  ttl: 600,
+  values: ["192.168.1.101", "192.168.1.102"]
+};
+
+fetch(API_URL, {
+  method: "PUT",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(updateRecord)
+})
+  .then(r => r.json())
+  .then(data => console.log("Updated:", data));
+
+// 5. 删除记录
+fetch(API_URL + "?name=api.example.com&type=A", {
+  method: "DELETE"
+})
+  .then(r => r.json())
+  .then(data => console.log("Deleted:", data));
+```
+
+## 错误处理
+
+### 常见错误响应
+
+#### 400 Bad Request
+```json
+{
+  "success": false,
+  "message": "'name' field is required"
+}
+```
+
+#### 404 Not Found
+```json
+{
+  "success": false,
+  "message": "Record not found: example.com UNKNOWN"
+}
+```
+
+#### 405 Method Not Allowed
+```json
+{
+  "success": false,
+  "message": "Method not allowed"
+}
+```
+
+## CORS 支持
+
+API 已启用 CORS，支持所有来源的跨域请求。响应头包含：
+
+```
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS
+Access-Control-Allow-Headers: Content-Type
+```
+
+## 日志输出
+
+服务器会记录所有 API 操作：
+
+```
+[DNSHijacker] 2025/12/29 15:35:30 API: Added DNS record: api.example.com A -> [192.168.1.100]
+[DNSHijacker] 2025/12/29 15:35:35 API: Replaced DNS record: api.example.com A -> [192.168.1.101 192.168.1.102]
+[DNSHijacker] 2025/12/29 15:35:40 API: Deleted DNS record: api.example.com A
+```
+
+## 限制
+
+- API 只有在使用 `-hijack` 标志启动时才可用
+- 名称和类型参数会自动规范化（小写/大写）
+- TTL 的默认值为 300 秒
+- 值数组不能为空
+
+## 与 DNS 查询的关系
+
+当 DNS 客户端查询时：
+
+1. 如果通过 API 添加的记录存在，返回配置的值
+2. 如果没有配置的记录，转发到 Google DNS API
+
+这样可以选择性地劫持某些域名，其他域名正常转发。
+
+## 安全建议
+
+1. 在生产环境中，应该限制 API 访问（通过防火墙或反向代理）
+2. 考虑添加身份验证（需要修改代码）
+3. 使用 HTTPS 加密传输
+4. 记录所有 API 操作用于审计
+
+## 故障排除
+
+### API 端点不可用
+
+- 确保使用了 `-hijack` 标志启动服务器
+- 检查服务器日志中的 "API endpoints available" 消息
+
+### 记录未被应用
+
+- 确保通过 API 添加的记录名称和类型正确
+- 检查 DNS 客户端查询的名称是否与配置匹配
+- 使用 GET 请求验证记录是否存在
+
+### CORS 错误
+
+- 确保浏览器请求的 Origin 被允许（默认允许所有）
+- 检查请求的 Content-Type 是否为 application/json

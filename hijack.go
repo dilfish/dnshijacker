@@ -1,0 +1,714 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/miekg/dns"
+)
+
+// DNSRecord represents a hijacked DNS record
+type DNSRecord struct {
+	Name   string   `json:"name"`   // Domain name (e.g., "example.com")
+	Type   string   `json:"type"`   // Record type (A, AAAA, CNAME, etc.)
+	TTL    uint32   `json:"ttl"`    // Time to live
+	Values []string `json:"values"` // Record values (IPs, hostnames, etc.)
+}
+
+// ConfigFile represents the structure of the configuration file
+type ConfigFile struct {
+	DnsApi  string      `json:"dnsApi"`  // DNS API endpoint URL
+	Records []DNSRecord `json:"records"` // List of DNS records to hijack
+}
+
+// DNSHijacker is an HTTP handler that hijacks DNS requests
+type DNSHijacker struct {
+	records map[string][]DNSRecord
+	dnsApi  string
+	mu      sync.RWMutex
+	logger  *log.Logger
+}
+
+// NewDNSHijacker creates a new DNS hijacker instance
+func NewDNSHijacker(logger *log.Logger) *DNSHijacker {
+	return &DNSHijacker{
+		records: make(map[string][]DNSRecord),
+		logger:  logger,
+	}
+}
+
+// LoadConfig loads DNS records from a JSON configuration file
+func (dh *DNSHijacker) LoadConfig(configPath string) error {
+	dh.mu.Lock()
+	defer dh.mu.Unlock()
+
+	// Read config file
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("failed to read config file: %v", err)
+	}
+
+	// Parse JSON
+	var config ConfigFile
+	err = json.Unmarshal(data, &config)
+	if err != nil {
+		return fmt.Errorf("failed to parse config file: %v", err)
+	}
+
+	// Set DNS API URL
+	if config.DnsApi != "" {
+		dh.dnsApi = config.DnsApi
+		dh.logger.Printf("DNS API endpoint: %s", dh.dnsApi)
+	} else {
+		// Use default if not specified
+		dh.dnsApi = "https://dns.google/dns-query"
+		dh.logger.Printf("Using default DNS API endpoint: %s", dh.dnsApi)
+	}
+
+	// Build lookup map: key is "domain.type" (lowercase)
+	dh.records = make(map[string][]DNSRecord)
+	for _, record := range config.Records {
+		// Normalize domain name (lowercase, ensure trailing dot for FQDN comparison)
+		domain := strings.ToLower(record.Name)
+		if !strings.HasSuffix(domain, ".") {
+			domain += "."
+		}
+
+		// Normalize record type (uppercase)
+		recordType := strings.ToUpper(record.Type)
+
+		// Create lookup key
+		key := fmt.Sprintf("%s:%s", domain, recordType)
+
+		dh.records[key] = append(dh.records[key], record)
+		dh.logger.Printf("Loaded DNS record: %s %s -> %v (TTL: %d)",
+			domain, recordType, record.Values, record.TTL)
+	}
+
+	dh.logger.Printf("Loaded %d DNS records from config", len(config.Records))
+	return nil
+}
+
+// AddRecord adds a DNS record to the hijacker
+func (dh *DNSHijacker) AddRecord(record DNSRecord) {
+	dh.mu.Lock()
+	defer dh.mu.Unlock()
+
+	domain := strings.ToLower(record.Name)
+	if !strings.HasSuffix(domain, ".") {
+		domain += "."
+	}
+
+	recordType := strings.ToUpper(record.Type)
+	key := fmt.Sprintf("%s:%s", domain, recordType)
+
+	dh.records[key] = append(dh.records[key], record)
+}
+
+// GetRecords retrieves DNS records for a given domain and type
+func (dh *DNSHijacker) GetRecords(domain string, recordType string) []DNSRecord {
+	dh.mu.RLock()
+	defer dh.mu.RUnlock()
+
+	// Normalize domain name
+	domain = strings.ToLower(domain)
+	if !strings.HasSuffix(domain, ".") {
+		domain += "."
+	}
+
+	// Normalize record type
+	recordType = strings.ToUpper(recordType)
+
+	// Create lookup key
+	key := fmt.Sprintf("%s:%s", domain, recordType)
+
+	return dh.records[key]
+}
+
+// ParseDNSQuery parses a DNS wire format query
+func (dh *DNSHijacker) ParseDNSQuery(queryData []byte) (*dns.Msg, error) {
+	msg := &dns.Msg{}
+	err := msg.Unpack(queryData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse DNS query: %v", err)
+	}
+	return msg, nil
+}
+
+// BuildDNSResponse builds a DNS response from records
+func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dns.Msg {
+	response := &dns.Msg{}
+	response.SetReply(query)
+	response.Authoritative = true
+
+	if len(records) == 0 {
+		// No records found, return NXDOMAIN
+		response.SetRcode(query, dns.RcodeNameError)
+		return response
+	}
+
+	// Get the question
+	if len(query.Question) == 0 {
+		return response
+	}
+
+	question := query.Question[0]
+
+	// Build answer section
+	for _, record := range records {
+		for _, value := range record.Values {
+			var rrHeader dns.RR_Header
+			rrHeader.Name = question.Name
+			rrHeader.Rrtype = question.Qtype
+			rrHeader.Class = question.Qclass
+			rrHeader.Ttl = record.TTL
+
+			var rr dns.RR
+
+			switch question.Qtype {
+			case dns.TypeA:
+				ipBytes := parseIP(value)
+				rr = &dns.A{
+					Hdr: rrHeader,
+					A:   net.IP(ipBytes[:]),
+				}
+			case dns.TypeAAAA:
+				ipBytes := parseIPv6(value)
+				rr = &dns.AAAA{
+					Hdr:  rrHeader,
+					AAAA: net.IP(ipBytes[:]),
+				}
+			case dns.TypeCNAME:
+				rr = &dns.CNAME{
+					Hdr:    rrHeader,
+					Target: value,
+				}
+			case dns.TypeTXT:
+				rr = &dns.TXT{
+					Hdr: rrHeader,
+					Txt: []string{value},
+				}
+			case dns.TypeMX:
+				parts := strings.Fields(value)
+				if len(parts) >= 2 {
+					preference := uint16(0)
+					fmt.Sscanf(parts[0], "%d", &preference)
+					rr = &dns.MX{
+						Hdr:        rrHeader,
+						Preference: preference,
+						Mx:         parts[1],
+					}
+				}
+				continue
+			default:
+				// Unsupported record type, skip
+				continue
+			}
+
+			if rr != nil {
+				response.Answer = append(response.Answer, rr)
+			}
+		}
+	}
+
+	return response
+}
+
+// ServeHTTP implements the http.Handler interface
+func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var dnsQuery []byte
+	var err error
+
+	// Set CORS headers
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+
+	// Handle OPTIONS request for CORS preflight
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Extract DNS query based on method
+	if r.Method == http.MethodGet {
+		dnsQuery, err = extractDNSQueryFromGET(r)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Invalid query: %v", err), http.StatusBadRequest)
+			return
+		}
+	} else if r.Method == http.MethodPost {
+		dnsQuery, err = io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+			return
+		}
+		defer r.Body.Close()
+	} else {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if len(dnsQuery) == 0 {
+		http.Error(w, "DNS query is empty", http.StatusBadRequest)
+		return
+	}
+
+	// Parse DNS query
+	query, err := dh.ParseDNSQuery(dnsQuery)
+	if err != nil {
+		dh.logger.Printf("Failed to parse DNS query: %v", err)
+		http.Error(w, fmt.Sprintf("Failed to parse query: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	// Get the question
+	var response *dns.Msg
+	if len(query.Question) == 0 {
+		response = &dns.Msg{}
+		response.SetReply(query)
+	} else {
+		question := query.Question[0]
+		dh.logger.Printf("DNS Query: %s %s", question.Name, dns.TypeToString[question.Qtype])
+
+		// Check if we have hijacked records for this query
+		records := dh.GetRecords(question.Name, dns.TypeToString[question.Qtype])
+
+		if len(records) > 0 {
+			dh.logger.Printf("Found hijacked record for %s %s", question.Name, dns.TypeToString[question.Qtype])
+			response = dh.BuildDNSResponse(query, records)
+		} else {
+			// Forward to Google DNS API
+			dh.logger.Printf("Forwarding to Google DNS: %s %s", question.Name, dns.TypeToString[question.Qtype])
+			response, err = dh.forwardToGoogleDNS(dnsQuery)
+			if err != nil {
+				dh.logger.Printf("Error forwarding to Google DNS: %v", err)
+				http.Error(w, fmt.Sprintf("Failed to query DNS: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+	}
+
+	// Serialize response
+	responseData, err := response.Pack()
+	if err != nil {
+		dh.logger.Printf("Failed to pack DNS response: %v", err)
+		http.Error(w, fmt.Sprintf("Failed to pack response: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	// Set response headers
+	w.Header().Set("Content-Type", "application/dns-message")
+	w.Header().Set("Cache-Control", "max-age=300")
+	w.WriteHeader(http.StatusOK)
+
+	// Write response
+	_, err = w.Write(responseData)
+	if err != nil {
+		dh.logger.Printf("Error writing response: %v", err)
+	}
+}
+
+// forwardToGoogleDNS forwards DNS query to configured DNS API endpoint
+func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte) (*dns.Msg, error) {
+	// Use configured DNS API endpoint
+	dnsApiURL := dh.dnsApi
+	if dnsApiURL == "" {
+		dnsApiURL = "https://dns.google/dns-query" // Fallback to default
+	}
+
+	req, err := http.NewRequest("POST", dnsApiURL, strings.NewReader(string(dnsQuery)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %v", err)
+	}
+
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("User-Agent", "DNSHijacker/1.0")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query DNS API: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("DNS API returned status %d: %s", resp.StatusCode, string(body))
+	}
+
+	responseData, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %v", err)
+	}
+
+	// Parse response
+	response := &dns.Msg{}
+	err = response.Unpack(responseData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse DNS response: %v", err)
+	}
+
+	return response, nil
+}
+
+// API Request/Response structures
+type APIRequest struct {
+	Name   string   `json:"name"`
+	Type   string   `json:"type"`
+	TTL    uint32   `json:"ttl"`
+	Values []string `json:"values"`
+}
+
+type APIResponse struct {
+	Success bool        `json:"success"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data,omitempty"`
+}
+
+type APIRecord struct {
+	Name   string   `json:"name"`
+	Type   string   `json:"type"`
+	TTL    uint32   `json:"ttl"`
+	Values []string `json:"values"`
+}
+
+// APIHandler handles HTTP API requests for record management
+func (dh *DNSHijacker) APIHandler(w http.ResponseWriter, r *http.Request) {
+	// Set JSON response headers
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+
+	// Handle preflight request
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		dh.handleAPIGet(w, r)
+	case http.MethodPost:
+		dh.handleAPIPost(w, r)
+	case http.MethodPut:
+		dh.handleAPIPut(w, r)
+	case http.MethodDelete:
+		dh.handleAPIDelete(w, r)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: "Method not allowed",
+		})
+	}
+}
+
+// handleAPIGet handles GET requests - retrieve records
+func (dh *DNSHijacker) handleAPIGet(w http.ResponseWriter, r *http.Request) {
+	// Parse query parameters
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	recordType := strings.TrimSpace(r.URL.Query().Get("type"))
+
+	if name == "" && recordType == "" {
+		// List all records
+		dh.handleListAllRecords(w)
+		return
+	}
+
+	if name == "" || recordType == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: "Both 'name' and 'type' query parameters are required",
+		})
+		return
+	}
+
+	records := dh.GetRecords(name, recordType)
+	if len(records) == 0 {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: fmt.Sprintf("No record found for %s %s", name, recordType),
+		})
+		return
+	}
+
+	// Convert to API response format
+	apiRecords := make([]APIRecord, len(records))
+	for i, r := range records {
+		apiRecords[i] = APIRecord{
+			Name:   r.Name,
+			Type:   r.Type,
+			TTL:    r.TTL,
+			Values: r.Values,
+		}
+	}
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: true,
+		Message: "Records retrieved successfully",
+		Data:    apiRecords,
+	})
+}
+
+// handleListAllRecords lists all records in the hijacker
+func (dh *DNSHijacker) handleListAllRecords(w http.ResponseWriter) {
+	dh.mu.RLock()
+	defer dh.mu.RUnlock()
+
+	var allRecords []APIRecord
+	recordMap := make(map[string]bool)
+
+	for _, recordList := range dh.records {
+		for _, record := range recordList {
+			key := fmt.Sprintf("%s:%s", record.Name, record.Type)
+			if !recordMap[key] {
+				allRecords = append(allRecords, APIRecord{
+					Name:   record.Name,
+					Type:   record.Type,
+					TTL:    record.TTL,
+					Values: record.Values,
+				})
+				recordMap[key] = true
+			}
+		}
+	}
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: true,
+		Message: fmt.Sprintf("Retrieved %d records", len(allRecords)),
+		Data:    allRecords,
+	})
+}
+
+// handleAPIPost handles POST requests - add or append records
+func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
+	var req APIRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: fmt.Sprintf("Invalid request body: %v", err),
+		})
+		return
+	}
+
+	// Validate request
+	if err := validateAPIRequest(req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: err.Error(),
+		})
+		return
+	}
+
+	// Add record
+	record := DNSRecord{
+		Name:   strings.TrimSuffix(req.Name, "."),
+		Type:   req.Type,
+		TTL:    req.TTL,
+		Values: req.Values,
+	}
+
+	dh.AddRecord(record)
+	dh.logger.Printf("API: Added DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
+
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: true,
+		Message: "Record added successfully",
+		Data: APIRecord{
+			Name:   record.Name,
+			Type:   record.Type,
+			TTL:    record.TTL,
+			Values: record.Values,
+		},
+	})
+}
+
+// handleAPIPut handles PUT requests - replace records
+func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
+	var req APIRequest
+	err := json.NewDecoder(r.Body).Decode(&req)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: fmt.Sprintf("Invalid request body: %v", err),
+		})
+		return
+	}
+
+	// Validate request
+	if err := validateAPIRequest(req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: err.Error(),
+		})
+		return
+	}
+
+	// Replace record (delete old, add new)
+	dh.DeleteRecordByNameAndType(req.Name, req.Type)
+
+	record := DNSRecord{
+		Name:   strings.TrimSuffix(req.Name, "."),
+		Type:   req.Type,
+		TTL:    req.TTL,
+		Values: req.Values,
+	}
+
+	dh.AddRecord(record)
+	dh.logger.Printf("API: Replaced DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: true,
+		Message: "Record replaced successfully",
+		Data: APIRecord{
+			Name:   record.Name,
+			Type:   record.Type,
+			TTL:    record.TTL,
+			Values: record.Values,
+		},
+	})
+}
+
+// handleAPIDelete handles DELETE requests - remove records
+func (dh *DNSHijacker) handleAPIDelete(w http.ResponseWriter, r *http.Request) {
+	// Get name and type from query parameters
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	recordType := strings.TrimSpace(r.URL.Query().Get("type"))
+
+	if name == "" || recordType == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: "Both 'name' and 'type' query parameters are required",
+		})
+		return
+	}
+
+	deleted := dh.DeleteRecordByNameAndType(name, recordType)
+	if !deleted {
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(APIResponse{
+			Success: false,
+			Message: fmt.Sprintf("Record not found: %s %s", name, recordType),
+		})
+		return
+	}
+
+	dh.logger.Printf("API: Deleted DNS record: %s %s", name, recordType)
+
+	w.WriteHeader(http.StatusOK)
+	json.NewEncoder(w).Encode(APIResponse{
+		Success: true,
+		Message: fmt.Sprintf("Record deleted successfully: %s %s", name, recordType),
+	})
+}
+
+// DeleteRecordByNameAndType deletes records by name and type
+func (dh *DNSHijacker) DeleteRecordByNameAndType(name string, recordType string) bool {
+	dh.mu.Lock()
+	defer dh.mu.Unlock()
+
+	// Normalize name and type
+	name = strings.ToLower(name)
+	if !strings.HasSuffix(name, ".") {
+		name += "."
+	}
+	recordType = strings.ToUpper(recordType)
+
+	key := fmt.Sprintf("%s:%s", name, recordType)
+
+	// Check if key exists
+	if _, exists := dh.records[key]; !exists {
+		return false
+	}
+
+	// Delete the key
+	delete(dh.records, key)
+	return true
+}
+
+// validateAPIRequest validates the API request
+func validateAPIRequest(req APIRequest) error {
+	if strings.TrimSpace(req.Name) == "" {
+		return fmt.Errorf("'name' field is required")
+	}
+	if strings.TrimSpace(req.Type) == "" {
+		return fmt.Errorf("'type' field is required")
+	}
+	if len(req.Values) == 0 {
+		return fmt.Errorf("'values' array must not be empty")
+	}
+	if req.TTL == 0 {
+		req.TTL = 300 // Default TTL
+	}
+	return nil
+}
+
+// Helper functions
+
+// extractDNSQueryFromGET extracts DNS query from GET request
+// According to RFC 8484, the query can be in base64url format in the "dns" parameter
+func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
+	queryParam := r.URL.Query().Get("dns")
+	if queryParam == "" {
+		return nil, fmt.Errorf("missing 'dns' query parameter")
+	}
+
+	// Decode from base64url
+	// Add padding if necessary
+	paddingNeeded := (4 - len(queryParam)%4) % 4
+	queryParam += strings.Repeat("=", paddingNeeded)
+
+	dnsQuery, err := base64.URLEncoding.DecodeString(queryParam)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode base64: %v", err)
+	}
+
+	return dnsQuery, nil
+}
+
+// parseIP parses a string IP address
+func parseIP(ipStr string) [4]byte {
+	parts := strings.Split(ipStr, ".")
+	ip := [4]byte{0, 0, 0, 0}
+	for i := 0; i < len(parts) && i < 4; i++ {
+		var b byte
+		fmt.Sscanf(parts[i], "%d", &b)
+		ip[i] = b
+	}
+	return ip
+}
+
+// parseIPv6 parses a string IPv6 address
+func parseIPv6(ipStr string) [16]byte {
+	ip := [16]byte{}
+	parts := strings.Split(ipStr, ":")
+	for i := 0; i < len(parts) && i < 16; i += 2 {
+		var num uint16
+		fmt.Sscanf(parts[i], "%x", &num)
+		ip[i] = byte(num >> 8)
+		ip[i+1] = byte(num)
+	}
+	return ip
+}
