@@ -4,31 +4,48 @@
 
 ## 概述
 
-DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些记录时，服务器会返回配置的值，而不是向 Google DNS API 转发查询。
+DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些记录时，服务器会返回配置的值，而不是把查询转发给上游 DoH 服务（`dnsApi`，默认 Google DNS）。
 
 ## 工作原理
 
-1. **启用劫持**：使用 `-hijack` 标志启动服务器
-2. **加载配置**：从 JSON 配置文件读取 DNS 记录
-3. **查询匹配**：收到 DNS 查询时，先检查配置的记录
+1. **启用劫持**：`-hijack` 默认为 `true`，无需显式传入；设为 `false` 可关闭
+2. **加载配置**：启动时从 `-config` 指定的 JSON 文件读取记录，也可通过 `/api/records` 动态增删改
+3. **查询匹配**：收到 DNS 查询时，按「域名 + 类型」精确查找记录
 4. **返回或转发**：
-   - 如果配置中有匹配的记录，直接返回配置的值
-   - 如果没有匹配的记录，转发到 Google DNS API
+   - 命中配置的记录：直接返回配置的值
+   - 未命中：转发到 `dnsApi` 上游
 
 ## 配置文件格式
 
-配置文件是 JSON 格式，包含 DNS 记录数组。每条记录有以下字段：
+配置文件是 JSON 对象：`dnsApi` 是可选的上游 DoH 地址，`records` 是 DNS 记录数组。每条记录有以下字段：
 
 ```json
-[
-  {
-    "name": "example.com",      // 域名（支持子域名）
-    "type": "A",                // DNS 记录类型（A, AAAA, CNAME, TXT, MX）
-    "ttl": 300,                 // TTL（生存时间）
-    "values": ["192.168.1.1"]   // 记录值数组（IP地址、主机名等）
-  }
-]
+{
+  "dnsApi": "https://dns.google/dns-query",
+  "records": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    }
+  ]
+}
 ```
+
+字段说明（标准 JSON，不支持注释）：
+
+- `name`：要劫持的域名。子域名需逐条列出，不支持通配符。
+- `type`：记录类型，支持 `A`、`AAAA`、`CNAME`、`TXT`、`MX`。
+- `ttl`：生存时间（秒）。
+- `values`：记录值数组，A 为 IPv4、AAAA 为 IPv6、CNAME 为主机名、TXT 为文本、MX 为 `"<优先级> <主机名>"`。
+
+补充说明：
+
+- `CNAME` 的值和 `MX` 的主机名会自动补全为 FQDN（结尾加点），配置里不必显式写尾点。
+- `MX` 的值格式是 `"<优先级> <主机名>"`，例如 `"10 mail.example.com"`。
+- `TXT` 值超过 255 字节时会自动拆成多个 `<character-string>`，适用于 DKIM 公钥、长 SPF 等场景。
+- 域名和记录类型大小写不敏感；配置里写非法值（如坏域名、非法 IP）会在查询时被跳过并记日志，不会让整个响应失败。
 
 ### 支持的记录类型
 
@@ -43,83 +60,84 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 ### dns_config.json
 
 ```json
-[
-  {
-    "name": "example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.1"]
-  },
-  {
-    "name": "www.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.2"]
-  },
-  {
-    "name": "api.example.com",
-    "type": "A",
-    "ttl": 600,
-    "values": ["192.168.1.10", "192.168.1.11"]
-  },
-  {
-    "name": "example.com",
-    "type": "AAAA",
-    "ttl": 300,
-    "values": ["2001:db8::1"]
-  },
-  {
-    "name": "redirect.example.com",
-    "type": "CNAME",
-    "ttl": 300,
-    "values": ["example.com"]
-  },
-  {
-    "name": "example.com",
-    "type": "TXT",
-    "ttl": 300,
-    "values": ["v=spf1 include:_spf.example.com ~all"]
-  },
-  {
-    "name": "example.com",
-    "type": "MX",
-    "ttl": 300,
-    "values": ["10 mail.example.com"]
-  }
-]
+{
+  "dnsApi": "https://dns.google/dns-query",
+  "records": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    },
+    {
+      "name": "www.example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.2"]
+    },
+    {
+      "name": "api.example.com",
+      "type": "A",
+      "ttl": 600,
+      "values": ["192.168.1.10", "192.168.1.11"]
+    },
+    {
+      "name": "example.com",
+      "type": "AAAA",
+      "ttl": 300,
+      "values": ["2001:db8::1"]
+    },
+    {
+      "name": "redirect.example.com",
+      "type": "CNAME",
+      "ttl": 300,
+      "values": ["example.com"]
+    },
+    {
+      "name": "example.com",
+      "type": "TXT",
+      "ttl": 300,
+      "values": ["v=spf1 include:_spf.example.com ~all"]
+    },
+    {
+      "name": "example.com",
+      "type": "MX",
+      "ttl": 300,
+      "values": ["10 mail.example.com"]
+    }
+  ]
+}
 ```
 
 ## 使用方法
 
-### 1. 启用劫持功能
+### 1. 使用默认配置启动
 
-使用 `-hijack` 标志启动服务器：
-
-```bash
-./dnshijacker -hijack
-```
-
-这会使用默认配置文件 `dns_config.json`。
-
-### 2. 使用自定义配置文件
-
-```bash
-./dnshijacker -hijack -config /path/to/custom_config.json
-```
-
-### 3. 指定端口
-
-```bash
-./dnshijacker -hijack -port :9999
-```
-
-### 4. 不启用劫持（默认行为）
+`-hijack` 默认为 `true`，直接启动就会加载 `dns_config.json`：
 
 ```bash
 ./dnshijacker
 ```
 
-不使用 `-hijack` 标志时，所有 DNS 查询都会转发到 Google DNS API。
+### 2. 使用自定义配置文件
+
+```bash
+./dnshijacker -config /path/to/custom_config.json
+```
+
+### 3. 指定端口
+
+```bash
+./dnshijacker -port :9999
+```
+
+### 4. 不启用劫持
+
+```bash
+./dnshijacker -hijack=false
+```
+
+此时不读取配置文件，所有 DNS 查询都转发到 `dnsApi` 上游（默认 Google DNS）。`/api/records` 与 `-hijack` 无关，关闭劫持后依然可用，但通过它添加的记录不会影响查询结果。
 
 ## 测试劫持功能
 
@@ -194,31 +212,35 @@ chmod +x example_client.sh
 
 ## 日志输出
 
-启用劫持时，服务器会输出详细的日志：
+启用劫持时，服务器会输出详细日志。日志开启了 `log.Lshortfile`，每行带文件名和行号（具体行号随版本变化）：
 
 ```
-[DNSHijacker] 2025/12/29 15:25:30 Loaded DNS record: example.com. A -> [192.168.1.1] (TTL: 300)
-[DNSHijacker] 2025/12/29 15:25:30 Loaded 7 DNS records from config
-[DNSHijacker] 2025/12/29 15:25:30 DNS hijacking enabled with config: dns_config.json
-[DNSHijacker] 2025/12/29 15:25:30 Starting DNS over HTTP server on :8080
-[DNSHijacker] 2025/12/29 15:25:30 DNS hijacking is ENABLED
+[DNSHijacker] 2025/12/29 15:25:30 hijack.go:69: DNS API endpoint: https://dns.google/dns-query
+[DNSHijacker] 2025/12/29 15:25:30 hijack.go:92: Loaded DNS record: example.com. A -> [192.168.1.1] (TTL: 300)
+[DNSHijacker] 2025/12/29 15:25:30 hijack.go:96: Loaded 7 DNS records from config
+[DNSHijacker] 2025/12/29 15:25:30 main.go:43: DNS hijacking enabled with config: dns_config.json
+[DNSHijacker] 2025/12/29 15:25:30 main.go:63: Starting DNS over HTTP server on :8080
 ```
+
+关闭劫持时会看到 `main.go:46: DNS hijacking is DISABLED (use -hijack flag to enable)`。
 
 查询时的日志：
 
 ```
-[DNSHijacker] 2025/12/29 15:25:35 DNS Query: example.com. A
-[DNSHijacker] 2025/12/29 15:25:35 Found hijacked record for example.com. A
+[DNSHijacker] 2025/12/29 15:25:35 hijack.go:287: DNS Query: example.com. A
+[DNSHijacker] 2025/12/29 15:25:35 hijack.go:293: Found hijacked record for example.com. A
 ```
 
 或者（未找到时转发）：
 
 ```
-[DNSHijacker] 2025/12/29 15:25:35 DNS Query: google.com. A
-[DNSHijacker] 2025/12/29 15:25:35 Forwarding to Google DNS: google.com. A
+[DNSHijacker] 2025/12/29 15:25:35 hijack.go:287: DNS Query: google.com. A
+[DNSHijacker] 2025/12/29 15:25:35 hijack.go:297: Forwarding to Google DNS: google.com. A
 ```
 
 ## 高级用法
+
+以下片段都是 `records` 数组中的单条记录，放进完整配置的 `records` 里即可。
 
 ### 1. 多个值的 A 记录（负载均衡）
 
@@ -255,30 +277,31 @@ chmod +x example_client.sh
 }
 ```
 
-### 4. 域名和子域名
+值不必带结尾的点，服务器会自动补全为 FQDN。
+
+### 4. 域名和子域名（不支持通配符）
 
 ```json
-[
-  {
-    "name": "example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.1"]
-  },
-  {
-    "name": "www.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.2"]
-  },
-  {
-    "name": "*.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.3"]
-  }
-]
+{
+  "dnsApi": "https://dns.google/dns-query",
+  "records": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    },
+    {
+      "name": "www.example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.2"]
+    }
+  ]
+}
 ```
+
+匹配是按「域名 + 类型」精确进行的，**不支持 `*.example.com` 这类通配符**：每个子域名都要单独列一条，未列出的子域名会转发到上游。
 
 ## 故障排除
 
@@ -300,17 +323,18 @@ chmod +x example_client.sh
 
 ### 3. DNS 查询返回 NXDOMAIN
 
-如果查询返回 NXDOMAIN（域名不存在）：
+命中劫持的记录不会返回 NXDOMAIN——只有转发到上游后，上游判定域名不存在时才会出现。排查顺序：
 
-- 检查配置中的域名是否正确
-- 确保记录类型匹配（A、AAAA、CNAME 等）
-- 检查大小写是否匹配
+- 看日志里有没有 `Found hijacked record for ...`：没有就说明未命中，查询被转发了
+- 核对名称是否**完全一致**（子域名要单独配置，不支持通配符）
+- 核对记录类型是否一致（查 A 不会命中只配了 CNAME 的记录）
+- 大小写不敏感，但多余的结尾点/空格会被规范化，无需手动处理
 
 ### 4. 没有劫持但应该有
 
-- 确保使用了 `-hijack` 标志启动服务器
-- 检查日志中的 "DNS hijacking is ENABLED"
-- 验证配置文件是否正确加载
+- `-hijack` 默认就是 `true`，确认没有被显式传成 `-hijack=false`
+- 检查启动日志里的 `Loaded N DNS records from config`；`N` 为 0 说明配置没被加载
+- 确认配置文件路径正确（`-config`，默认 `dns_config.json`，相对于工作目录）
 
 ## 性能考虑
 
@@ -321,9 +345,10 @@ chmod +x example_client.sh
 ## 安全考虑
 
 1. **配置文件权限**：确保配置文件只能被授权用户读取
-2. **输入验证**：IP 地址和域名都经过验证
+2. **输入验证**：IP 地址和域名在构造响应前会经过校验，非法值被跳过并记日志
 3. **日志信息**：包含所有查询和转发的详细日志
 4. **CORS 头**：仍然允许所有来源（可根据需要限制）
+5. **API 无鉴权**：`/api/records` 可以任意增删改记录，且变更只存在内存里（重启丢失）。对外暴露前请放在带鉴权的反向代理之后
 
 ## 生产部署
 
@@ -333,12 +358,11 @@ chmod +x example_client.sh
 # 构建镜像
 docker build -t dnshijacker .
 
-# 运行容器（启用劫持）
-docker run -d \
-  -p 8080:8080 \
-  -v /path/to/dns_config.json:/app/dns_config.json \
-  dnshijacker -hijack -config /app/dns_config.json
+# 运行容器（挂载配置文件；-hijack 默认为 true）
+docker run -d -p 8080:8080 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker
 ```
+
+容器内工作目录是 `/app`，默认读取 `/app/dns_config.json`；也可以用 `-config /path/to/file` 指定其他路径。
 
 ### Systemd 服务
 
@@ -388,40 +412,46 @@ server {
 
 ## 常见用例
 
+以下都是可以直接保存为配置文件的完整内容。
+
 ### 1. 本地开发环境
 
 重定向开发域名到本地服务器：
 
 ```json
-[
-  {
-    "name": "dev.example.com",
-    "type": "A",
-    "ttl": 60,
-    "values": ["127.0.0.1"]
-  },
-  {
-    "name": "api.dev.example.com",
-    "type": "A",
-    "ttl": 60,
-    "values": ["127.0.0.1"]
-  }
-]
+{
+  "records": [
+    {
+      "name": "dev.example.com",
+      "type": "A",
+      "ttl": 60,
+      "values": ["127.0.0.1"]
+    },
+    {
+      "name": "api.dev.example.com",
+      "type": "A",
+      "ttl": 60,
+      "values": ["127.0.0.1"]
+    }
+  ]
+}
 ```
 
 ### 2. 服务迁移
 
-在迁移期间指向新服务器：
+在迁移期间指向新服务器（`192.168.100.1` 即新服务器 IP）：
 
 ```json
-[
-  {
-    "name": "example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.100.1"]  // 新服务器 IP
-  }
-]
+{
+  "records": [
+    {
+      "name": "example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.100.1"]
+    }
+  ]
+}
 ```
 
 ### 3. 地理位置负载均衡
@@ -429,14 +459,16 @@ server {
 根据客户端位置返回不同的 IP（需要应用级支持）：
 
 ```json
-[
-  {
-    "name": "cdn.example.com",
-    "type": "A",
-    "ttl": 60,
-    "values": ["203.0.113.1", "198.51.100.1", "192.0.2.1"]
-  }
-]
+{
+  "records": [
+    {
+      "name": "cdn.example.com",
+      "type": "A",
+      "ttl": 60,
+      "values": ["203.0.113.1", "198.51.100.1", "192.0.2.1"]
+    }
+  ]
+}
 ```
 
 ### 4. 多租户 DNS
@@ -444,20 +476,22 @@ server {
 为不同的客户提供不同的解析结果：
 
 ```json
-[
-  {
-    "name": "customer1.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.1"]
-  },
-  {
-    "name": "customer2.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.2"]
-  }
-]
+{
+  "records": [
+    {
+      "name": "customer1.example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.1"]
+    },
+    {
+      "name": "customer2.example.com",
+      "type": "A",
+      "ttl": 300,
+      "values": ["192.168.1.2"]
+    }
+  ]
+}
 ```
 
 ## 许可证

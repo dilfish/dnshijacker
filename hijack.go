@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 )
@@ -206,9 +208,14 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 					Target: target,
 				}
 			case dns.TypeTXT:
+				chunks, err := splitTXTValue(value)
+				if err != nil {
+					dh.logger.Printf("Skipping invalid TXT record value (length %d): %v", len(value), err)
+					continue
+				}
 				rr = &dns.TXT{
 					Hdr: rrHeader,
-					Txt: []string{value},
+					Txt: chunks,
 				}
 			case dns.TypeMX:
 				preference, host, err := parseMXValue(value)
@@ -476,28 +483,44 @@ func (dh *DNSHijacker) handleAPIGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleListAllRecords lists all records in the hijacker
+// handleListAllRecords lists all records in the hijacker.
+//
+// POST appends to the stored record list, so several entries can share the same
+// name and type. They are merged here into a single APIRecord whose values are
+// concatenated and whose TTL is the largest TTL among the merged entries.
 func (dh *DNSHijacker) handleListAllRecords(w http.ResponseWriter) {
 	dh.mu.RLock()
 	defer dh.mu.RUnlock()
 
-	var allRecords []APIRecord
-	recordMap := make(map[string]bool)
-
-	for _, recordList := range dh.records {
+	merged := make(map[string]APIRecord, len(dh.records))
+	for key, recordList := range dh.records {
+		if len(recordList) == 0 {
+			continue
+		}
+		agg := APIRecord{
+			Name: recordList[0].Name,
+			Type: recordList[0].Type,
+		}
 		for _, record := range recordList {
-			key := fmt.Sprintf("%s:%s", record.Name, record.Type)
-			if !recordMap[key] {
-				allRecords = append(allRecords, APIRecord{
-					Name:   record.Name,
-					Type:   record.Type,
-					TTL:    record.TTL,
-					Values: record.Values,
-				})
-				recordMap[key] = true
+			agg.Values = append(agg.Values, record.Values...)
+			if record.TTL > agg.TTL {
+				agg.TTL = record.TTL
 			}
 		}
+		merged[key] = agg
 	}
+
+	allRecords := make([]APIRecord, 0, len(merged))
+	for _, record := range merged {
+		allRecords = append(allRecords, record)
+	}
+	sort.Slice(allRecords, func(i, j int) bool {
+		nameI, nameJ := strings.ToLower(allRecords[i].Name), strings.ToLower(allRecords[j].Name)
+		if nameI == nameJ {
+			return allRecords[i].Type < allRecords[j].Type
+		}
+		return nameI < nameJ
+	})
 
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(APIResponse{
@@ -717,6 +740,43 @@ func normalizeDomainValue(value string) (string, error) {
 		return "", fmt.Errorf("invalid domain name %q", value)
 	}
 	return value, nil
+}
+
+// maxTXTChunkLen is the maximum length of a single <character-string> in a TXT
+// record (RFC 1035 section 3.3).
+const maxTXTChunkLen = 255
+
+// maxTXTRdataLen is the maximum total length of a TXT RDATA field, including
+// the length byte of every <character-string>.
+const maxTXTRdataLen = 65535
+
+// splitTXTValue splits a TXT value into <character-string>s of at most
+// maxTXTChunkLen bytes each. Long values (DKIM keys, SPF policies, ...) are
+// carried as several strings inside a single TXT record, which is how resolvers
+// expect them to be chunked. Multi-byte UTF-8 runes are never split.
+func splitTXTValue(value string) ([]string, error) {
+	chunks := make([]string, 0, len(value)/maxTXTChunkLen+1)
+	remaining := value
+	for len(remaining) > maxTXTChunkLen {
+		cut := maxTXTChunkLen
+		// remaining[cut] starts the next chunk; move the cut back if it would
+		// split a multi-byte UTF-8 rune.
+		for cut > 0 && !utf8.RuneStart(remaining[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = maxTXTChunkLen
+		}
+		chunks = append(chunks, remaining[:cut])
+		remaining = remaining[cut:]
+	}
+	chunks = append(chunks, remaining)
+
+	// RDATA is the payload plus one length byte per chunk.
+	if rdataLen := len(value) + len(chunks); rdataLen > maxTXTRdataLen {
+		return nil, fmt.Errorf("value needs %d bytes of RDATA, limit is %d", rdataLen, maxTXTRdataLen)
+	}
+	return chunks, nil
 }
 
 // parseMXValue parses an MX record value in "<preference> <host>" form.

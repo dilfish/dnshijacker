@@ -1,6 +1,6 @@
 # DNS over HTTP Proxy
 
-A DNS over HTTP (DoH) proxy implementation in Go that forwards DNS queries to Google's DNS API (`https://dns.google/dns-query`).
+A DNS over HTTP (DoH) proxy in Go with optional record hijacking. Queries that match a hijacked record are answered locally; every other query is forwarded to a configurable upstream DoH resolver (Google DNS by default).
 
 ## Features
 
@@ -8,8 +8,9 @@ A DNS over HTTP (DoH) proxy implementation in Go that forwards DNS queries to Go
 - **Dual Protocol Support**: 
   - GET requests with base64url-encoded DNS queries
   - POST requests with DNS messages in the request body
+- **Record Hijacking**: Answer A, AAAA, CNAME, TXT and MX queries from `dns_config.json` or the `/api/records` CRUD API
+- **Configurable Upstream**: Point `dnsApi` at any RFC 8484 endpoint
 - **CORS Enabled**: Allows cross-origin requests for browser-based DNS clients
-- **Google DNS Integration**: Forwards all queries to Google's public DNS service
 - **Health Check Endpoint**: Built-in `/health` endpoint for monitoring
 - **Production Ready**: Includes proper error handling and logging
 
@@ -22,10 +23,18 @@ go build -o dnshijacker
 ## Run
 
 ```bash
-./dnshijacker
+./dnshijacker                                   # hijacking on, reads dns_config.json
+./dnshijacker -config /path/to/config.json -port :9999
+./dnshijacker -hijack=false                     # pure proxy; /api/records stays available
 ```
 
-The server will start on `http://localhost:8080`
+The server will start on `http://localhost:8080` by default.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-config` | `dns_config.json` | Path to the DNS record configuration file |
+| `-port` | `:8080` | Listen address |
+| `-hijack` | `true` | Load records from the config file; set `false` to run as a pure proxy |
 
 ## API Endpoints
 
@@ -66,6 +75,20 @@ Response:
 ```json
 {"status":"ok","service":"DNS over HTTP"}
 ```
+
+### Records API
+
+**Endpoint**: `/api/records` (always registered, independent of `-hijack`)
+
+Supports `GET` (list/query), `POST` (append), `PUT` (replace) and `DELETE`.
+See [API_DOCS.md](API_DOCS.md) for the full reference.
+
+```bash
+curl http://localhost:8080/api/records
+curl -X POST http://localhost:8080/api/records -d '{"name":"dev.example.com","type":"A","values":["127.0.0.1"]}'
+```
+
+Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json`.
 
 ## Using with dig
 
@@ -138,30 +161,44 @@ req.end();
 
 ### Main Components
 
-1. **dnsQueryHandler**: Main handler for DNS queries
-   - Supports GET and POST methods
-   - Validates and extracts DNS queries
-   - Forwards to Google DNS API
-   - Returns responses with proper headers
+1. **`DNSHijacker.ServeHTTP`** (`hijack.go`): DoH handler behind `/dns-query`
+   - CORS headers, GET (`?dns=`) and POST (`application/dns-message`) parsing
+   - Looks up hijacked records, otherwise forwards to the configured upstream
+   - Serializes the response with `Cache-Control: max-age=300`
 
-2. **extractDNSQueryFromGET**: Extracts DNS query from GET request
-   - Handles base64url decoding
-   - Manages padding for base64url format
+2. **Record store**: `map["fqdn:TYPE"][]DNSRecord` guarded by a `sync.RWMutex`
+   - `LoadConfig` reads the JSON config file at startup
+   - `AddRecord` / `GetRecords` / `DeleteRecordByNameAndType` back the API
 
-3. **forwardToGoogleDNS**: Forwards query to Google DNS API
-   - Handles HTTPS communication
-   - Manages error handling
-   - Preserves DNS message format
+3. **`BuildDNSResponse`**: turns stored records into DNS answers
+   - A/AAAA values are validated as IPv4/IPv6 addresses
+   - CNAME targets and MX hosts are normalized to FQDN (non-FQDN values would fail to pack)
+   - TXT values longer than 255 bytes are split into several `<character-string>`s
+   - Values that cannot be represented are skipped and logged
 
-4. **healthCheckHandler**: Provides service health status
+4. **`forwardToGoogleDNS`**: POSTs the original wire query to the `dnsApi` endpoint
+   (name is historical; the endpoint is configurable)
+
+5. **`APIHandler`**: `/api/records` CRUD endpoint
+
+6. **`healthCheckHandler`**: `/health` service status
 
 ## Configuration
 
-The server uses hardcoded configuration which can be modified:
+Three flags control startup: `-config`, `-port` and `-hijack` (see [Run](#run)). The config file is a JSON object:
 
-- **Port**: Change `defaultPort` in `main.go`
-- **DNS API**: Change `googleDNSAPI` in `main.go`
-- **CORS Origin**: Modify CORS headers in `dnsQueryHandler`
+```json
+{
+  "dnsApi": "https://dns.google/dns-query",
+  "records": [
+    {"name": "example.com", "type": "A", "ttl": 300, "values": ["192.168.1.1"]}
+  ]
+}
+```
+
+- `dnsApi` is optional; it defaults to Google DNS.
+- Records support `A`, `AAAA`, `CNAME`, `TXT` and `MX`; an `MX` value is `"<preference> <host>"`.
+- Matching is exact on name + type: no wildcards, and a configured CNAME is only answered for `CNAME` queries.
 
 ## Testing
 
@@ -173,12 +210,11 @@ go test -v
 
 Test coverage:
 
-- Health check endpoint
-- CORS headers validation
-- DNS query extraction from GET/POST
-- Error handling for invalid requests
-- Empty request body handling
-- Invalid HTTP methods
+- Health check endpoint and CORS headers
+- DNS query extraction from GET/POST and error handling
+- Config loading and record store (add/get/delete)
+- DNS answer building for A/AAAA/CNAME/TXT/MX, including FQDN normalization and TXT chunking
+- Hijacked vs. forwarded queries end to end, and `/api/records` CRUD
 
 ## Performance
 
@@ -254,10 +290,12 @@ server {
 
 ## Limitations
 
-1. Currently uses a fixed connection to Google DNS API
-2. No query caching (relies on HTTP Cache-Control headers)
-3. No rate limiting
-4. Single instance only (no clustering support)
+1. Match is exact on name + type: no wildcard records, and a hijacked CNAME is not expanded for A/AAAA queries
+2. Records added through the API are kept in memory and lost on restart; `dns_config.json` is never rewritten
+3. `/api/records` has no authentication and CORS allows every origin — put it behind a reverse proxy with auth before exposing it
+4. No query caching (relies on HTTP Cache-Control headers) and no rate limiting
+5. Single instance only (no clustering support)
+6. No EDNS(0)/DNSSEC handling: hijacked answers carry no OPT record and no SOA
 
 ## Future Enhancements
 
@@ -266,7 +304,7 @@ server {
 - [ ] Rate limiting
 - [ ] Query logging and analytics
 - [ ] Custom certificate support
-- [ ] Configuration file support
+- [ ] Persist API changes back to the config file (or a datastore)
 - [ ] Metrics export (Prometheus format)
 - [ ] Load balancing support
 
@@ -283,7 +321,7 @@ lsof -i :8080
 ### DNS queries failing
 
 1. Check internet connectivity
-2. Verify Google DNS API is accessible: `curl https://dns.google/dns-query`
+2. Verify the upstream DoH endpoint (`dnsApi`, Google DNS by default) is accessible: `curl https://dns.google/dns-query`
 3. Check server logs for error messages
 
 ### CORS errors in browser

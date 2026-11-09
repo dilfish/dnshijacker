@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 )
@@ -532,6 +533,90 @@ func TestBuildDNSResponseTXT(t *testing.T) {
 	}
 }
 
+func TestSplitTXTValue(t *testing.T) {
+	utf8Boundary := strings.Repeat("a", 254) + "中"
+
+	tests := []struct {
+		name       string
+		value      string
+		wantChunks int
+		wantErr    bool
+	}{
+		{"empty", "", 1, false},
+		{"short", "hello world", 1, false},
+		{"exactly 255 bytes", strings.Repeat("a", maxTXTChunkLen), 1, false},
+		{"256 bytes", strings.Repeat("a", 256), 2, false},
+		{"300 bytes", strings.Repeat("a", 300), 2, false},
+		{"510 bytes", strings.Repeat("a", 510), 2, false},
+		{"511 bytes", strings.Repeat("a", 511), 3, false},
+		{"utf8 rune on chunk boundary", utf8Boundary, 2, false},
+		{"beyond rdata limit", strings.Repeat("a", maxTXTRdataLen), 0, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chunks, err := splitTXTValue(tt.value)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %d chunks", len(chunks))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(chunks) != tt.wantChunks {
+				t.Fatalf("expected %d chunks, got %d: %q", tt.wantChunks, len(chunks), chunks)
+			}
+			for i, chunk := range chunks {
+				if len(chunk) > maxTXTChunkLen {
+					t.Errorf("chunk %d is %d bytes, limit is %d", i, len(chunk), maxTXTChunkLen)
+				}
+				if !utf8.ValidString(chunk) {
+					t.Errorf("chunk %d is not valid UTF-8: %q", i, chunk)
+				}
+			}
+			if got := strings.Join(chunks, ""); got != tt.value {
+				t.Errorf("chunks do not round-trip: got %d bytes, want %d", len(got), len(tt.value))
+			}
+		})
+	}
+}
+
+func TestBuildDNSResponseTXTSplitsLongValue(t *testing.T) {
+	dh := newTestHijacker()
+	query := makeDNSQuery("dkim.example.com", dns.TypeTXT)
+	long := "v=DKIM1; k=rsa; p=" + strings.Repeat("A", 400)
+	records := []DNSRecord{{Name: "dkim.example.com", Type: "TXT", TTL: 300, Values: []string{long}}}
+
+	resp := dh.BuildDNSResponse(query, records)
+	if len(resp.Answer) != 1 {
+		t.Fatalf("expected 1 answer, got %d", len(resp.Answer))
+	}
+	txt, ok := resp.Answer[0].(*dns.TXT)
+	if !ok {
+		t.Fatalf("expected TXT record, got %T", resp.Answer[0])
+	}
+	if len(txt.Txt) < 2 {
+		t.Fatalf("expected the long value to be split, got %d strings", len(txt.Txt))
+	}
+	if got := strings.Join(txt.Txt, ""); got != long {
+		t.Errorf("TXT value does not round-trip: got %d bytes, want %d", len(got), len(long))
+	}
+
+	wire, err := resp.Pack()
+	if err != nil {
+		t.Fatalf("long TXT response must be packable: %v", err)
+	}
+	unpacked := &dns.Msg{}
+	if err := unpacked.Unpack(wire); err != nil {
+		t.Fatalf("failed to unpack response: %v", err)
+	}
+	if got := strings.Join(unpacked.Answer[0].(*dns.TXT).Txt, ""); got != long {
+		t.Errorf("unpacked TXT value does not round-trip: got %d bytes, want %d", len(got), len(long))
+	}
+}
+
 func TestBuildDNSResponseMX(t *testing.T) {
 	dh := newTestHijacker()
 	query := makeDNSQuery("example.com", dns.TypeMX)
@@ -701,6 +786,41 @@ func TestServeHTTPHijackedCNAMEAndMXValuesWithoutFQDN(t *testing.T) {
 				t.Errorf("unexpected answer: %s", resp.Answer[0])
 			}
 		})
+	}
+}
+
+// Regression test: TXT values longer than 255 bytes used to make the handler
+// return 500 ("dns: string exceeded 255 bytes in txt").
+func TestServeHTTPHijackedLongTXT(t *testing.T) {
+	dh := newTestHijacker()
+	long := "v=DKIM1; k=rsa; p=" + strings.Repeat("A", 400)
+	dh.AddRecord(DNSRecord{Name: "dkim.example.com", Type: "TXT", TTL: 300, Values: []string{long}})
+
+	wire, err := makeDNSQuery("dkim.example.com", dns.TypeTXT).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+	req.Header.Set("Content-Type", "application/dns-message")
+	rr := httptest.NewRecorder()
+	dh.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	resp := &dns.Msg{}
+	if err := resp.Unpack(rr.Body.Bytes()); err != nil {
+		t.Fatalf("failed to unpack response: %v", err)
+	}
+	if len(resp.Answer) != 1 {
+		t.Fatalf("expected 1 answer, got %d", len(resp.Answer))
+	}
+	txt, ok := resp.Answer[0].(*dns.TXT)
+	if !ok {
+		t.Fatalf("expected TXT record, got %T", resp.Answer[0])
+	}
+	if got := strings.Join(txt.Txt, ""); got != long {
+		t.Errorf("TXT value does not round-trip: got %d bytes, want %d", len(got), len(long))
 	}
 }
 
@@ -1007,4 +1127,70 @@ func TestAPIHandler(t *testing.T) {
 			t.Errorf("expected CORS header, got %q", origin)
 		}
 	})
+}
+
+func TestAPIListAllMergesDuplicateRecords(t *testing.T) {
+	dh := newTestHijacker()
+	dh.AddRecord(DNSRecord{Name: "example.com", Type: "A", TTL: 60, Values: []string{"192.168.1.1"}})
+	dh.AddRecord(DNSRecord{Name: "example.com", Type: "A", TTL: 300, Values: []string{"192.168.1.2"}})
+	dh.AddRecord(DNSRecord{Name: "www.example.com", Type: "A", TTL: 60, Values: []string{"192.168.1.3"}})
+
+	req := httptest.NewRequest("GET", "/api/records", nil)
+	rr := httptest.NewRecorder()
+	dh.APIHandler(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+
+	var resp APIResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	records, ok := resp.Data.([]interface{})
+	if !ok {
+		t.Fatalf("expected data to be an array, got %T", resp.Data)
+	}
+	if len(records) != 2 {
+		t.Fatalf("expected 2 merged records, got %d: %v", len(records), records)
+	}
+
+	// Records are sorted by name.
+	first := records[0].(map[string]interface{})
+	if first["name"] != "example.com" {
+		t.Fatalf("expected example.com first, got %v", first["name"])
+	}
+	values := first["values"].([]interface{})
+	if len(values) != 2 || values[0] != "192.168.1.1" || values[1] != "192.168.1.2" {
+		t.Errorf("expected both appended values in insertion order, got %v", values)
+	}
+	if ttl := int(first["ttl"].(float64)); ttl != 300 {
+		t.Errorf("expected merged TTL to be the maximum (300), got %d", ttl)
+	}
+
+	second := records[1].(map[string]interface{})
+	if second["name"] != "www.example.com" {
+		t.Errorf("expected www.example.com second, got %v", second["name"])
+	}
+}
+
+func TestAPIListAllEmpty(t *testing.T) {
+	dh := newTestHijacker()
+	req := httptest.NewRequest("GET", "/api/records", nil)
+	rr := httptest.NewRecorder()
+	dh.APIHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var resp APIResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+	records, ok := resp.Data.([]interface{})
+	if !ok {
+		t.Fatalf("expected data to be an empty array, got %T (%v)", resp.Data, resp.Data)
+	}
+	if len(records) != 0 {
+		t.Errorf("expected no records, got %d", len(records))
+	}
 }

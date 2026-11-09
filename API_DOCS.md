@@ -4,8 +4,7 @@
 
 ## 概述
 
-当使用 `-hijack` 标志启动服务器时，会自动启用 HTTP API。API 端点为 `/api/records`，支持以下操作：
-
+API 端点为 `/api/records`，**始终注册**，与 `-hijack` 开关无关：即使关闭劫持也可以用它查看和预置记录（关闭劫持时这些记录不影响查询结果）。支持以下操作：
 - **GET** - 查询 DNS 记录
 - **POST** - 添加 DNS 记录
 - **PUT** - 覆盖 DNS 记录
@@ -14,7 +13,8 @@
 ## 启动服务器
 
 ```bash
-./dnshijacker -hijack
+./dnshijacker                 # -hijack 默认为 true
+./dnshijacker -port :9999     # 指定端口
 ```
 
 服务器会在 `http://localhost:8080` 启动，API 端点为 `http://localhost:8080/api/records`。
@@ -23,7 +23,7 @@
 
 所有 API 响应都是 JSON 格式，包含以下字段：
 
-```json
+```jsonc
 {
   "success": true/false,
   "message": "操作结果描述",
@@ -45,12 +45,24 @@ GET /api/records
 curl -X GET "http://localhost:8080/api/records"
 ```
 
+同一个「域名 + 类型」可能存在多条记录（`POST` 是追加语义）。列表接口会把它们**合并成一条**返回：
+
+- `values` 按写入顺序拼接
+- `ttl` 取这些记录中的**最大值**（仅用于列表展示；DNS 响应里每条记录仍使用各自的 TTL）
+- 结果按 `name`、`type` 升序排序，保证输出稳定
+
 **响应示例**：
 ```json
 {
   "success": true,
   "message": "Retrieved 3 records",
   "data": [
+    {
+      "name": "api.example.com",
+      "type": "A",
+      "ttl": 600,
+      "values": ["192.168.1.10", "192.168.1.11"]
+    },
     {
       "name": "example.com",
       "type": "A",
@@ -62,12 +74,6 @@ curl -X GET "http://localhost:8080/api/records"
       "type": "A",
       "ttl": 300,
       "values": ["192.168.1.2"]
-    },
-    {
-      "name": "api.example.com",
-      "type": "A",
-      "ttl": 600,
-      "values": ["192.168.1.10", "192.168.1.11"]
     }
   ]
 }
@@ -514,8 +520,10 @@ Access-Control-Allow-Headers: Content-Type
 
 ## 限制
 
-- API 只有在使用 `-hijack` 标志启动时才可用
+- API 始终可用，与 `-hijack` 开关无关
+- **变更只保存在内存中**：重启进程后全部丢失，并重新加载 `dns_config.json`；API 不会回写配置文件
 - 名称和类型参数会自动规范化（小写/大写）
+- 同一个「域名 + 类型」可以有多个值，`POST` 是追加、`PUT` 是覆盖
 - TTL 的默认值为 300 秒
 - 值数组不能为空
 
@@ -523,30 +531,31 @@ Access-Control-Allow-Headers: Content-Type
 
 当 DNS 客户端查询时：
 
-1. 如果通过 API 添加的记录存在，返回配置的值
-2. 如果没有配置的记录，转发到 Google DNS API
+1. 如果存在匹配的劫持记录（来自配置文件或 API），返回配置的值
+2. 否则转发到 `dnsApi` 上游（默认 Google DNS）
 
-这样可以选择性地劫持某些域名，其他域名正常转发。
+这样可以选择性地劫持某些域名，其他域名正常转发。关闭劫持（`-hijack=false`）时上述第 1 步不生效，所有查询都会转发。
 
 ## 安全建议
 
-1. 在生产环境中，应该限制 API 访问（通过防火墙或反向代理）
-2. 考虑添加身份验证（需要修改代码）
-3. 使用 HTTPS 加密传输
+1. API 没有鉴权，且 CORS 允许所有来源；对外暴露前请放在带鉴权的反向代理之后，或用防火墙限制来源
+2. 使用 HTTPS 加密传输
+3. 变更不持久化，重要记录请写进 `dns_config.json` 而不是只通过 API 添加
 4. 记录所有 API 操作用于审计
 
 ## 故障排除
 
 ### API 端点不可用
 
-- 确保使用了 `-hijack` 标志启动服务器
-- 检查服务器日志中的 "API endpoints available" 消息
+- API 与 `-hijack` 无关，端点始终注册；先确认进程在监听、端口和路径正确（`/api/records`）
+- 检查服务器日志中的 `main.go: API endpoints available at ...` 消息
 
 ### 记录未被应用
 
-- 确保通过 API 添加的记录名称和类型正确
-- 检查 DNS 客户端查询的名称是否与配置匹配
+- 确保通过 API 添加的记录名称和类型正确（域名、类型需与查询完全一致）
+- 关闭劫持（`-hijack=false`）时 API 记录不会参与解析
 - 使用 GET 请求验证记录是否存在
+- 重启后 API 添加的记录会丢失，需要重新添加或写进配置文件
 
 ### CORS 错误
 
