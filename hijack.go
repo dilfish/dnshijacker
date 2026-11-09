@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -175,21 +176,34 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 
 			switch question.Qtype {
 			case dns.TypeA:
-				ipBytes := parseIP(value)
+				ip, err := parseIP(value)
+				if err != nil {
+					dh.logger.Printf("Skipping invalid A record value %q: %v", value, err)
+					continue
+				}
 				rr = &dns.A{
 					Hdr: rrHeader,
-					A:   net.IP(ipBytes[:]),
+					A:   ip,
 				}
 			case dns.TypeAAAA:
-				ipBytes := parseIPv6(value)
+				ip, err := parseIPv6(value)
+				if err != nil {
+					dh.logger.Printf("Skipping invalid AAAA record value %q: %v", value, err)
+					continue
+				}
 				rr = &dns.AAAA{
 					Hdr:  rrHeader,
-					AAAA: net.IP(ipBytes[:]),
+					AAAA: ip,
 				}
 			case dns.TypeCNAME:
+				target, err := normalizeDomainValue(value)
+				if err != nil {
+					dh.logger.Printf("Skipping invalid CNAME record value %q: %v", value, err)
+					continue
+				}
 				rr = &dns.CNAME{
 					Hdr:    rrHeader,
-					Target: value,
+					Target: target,
 				}
 			case dns.TypeTXT:
 				rr = &dns.TXT{
@@ -197,17 +211,16 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 					Txt: []string{value},
 				}
 			case dns.TypeMX:
-				parts := strings.Fields(value)
-				if len(parts) >= 2 {
-					preference := uint16(0)
-					fmt.Sscanf(parts[0], "%d", &preference)
-					rr = &dns.MX{
-						Hdr:        rrHeader,
-						Preference: preference,
-						Mx:         parts[1],
-					}
+				preference, host, err := parseMXValue(value)
+				if err != nil {
+					dh.logger.Printf("Skipping invalid MX record value %q: %v", value, err)
+					continue
 				}
-				continue
+				rr = &dns.MX{
+					Hdr:        rrHeader,
+					Preference: preference,
+					Mx:         host,
+				}
 			default:
 				// Unsupported record type, skip
 				continue
@@ -508,7 +521,7 @@ func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate request
-	if err := validateAPIRequest(req); err != nil {
+	if err := validateAPIRequest(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(APIResponse{
 			Success: false,
@@ -555,7 +568,7 @@ func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate request
-	if err := validateAPIRequest(req); err != nil {
+	if err := validateAPIRequest(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(APIResponse{
 			Success: false,
@@ -649,7 +662,7 @@ func (dh *DNSHijacker) DeleteRecordByNameAndType(name string, recordType string)
 }
 
 // validateAPIRequest validates the API request
-func validateAPIRequest(req APIRequest) error {
+func validateAPIRequest(req *APIRequest) error {
 	if strings.TrimSpace(req.Name) == "" {
 		return fmt.Errorf("'name' field is required")
 	}
@@ -688,27 +701,59 @@ func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
 	return dnsQuery, nil
 }
 
-// parseIP parses a string IP address
-func parseIP(ipStr string) [4]byte {
-	parts := strings.Split(ipStr, ".")
-	ip := [4]byte{0, 0, 0, 0}
-	for i := 0; i < len(parts) && i < 4; i++ {
-		var b byte
-		fmt.Sscanf(parts[i], "%d", &b)
-		ip[i] = b
+// normalizeDomainValue validates a configured domain value and returns it as a
+// fully qualified name. miekg/dns refuses to pack record values that are not
+// FQDN-terminated ("dns: domain must be fully qualified"), so CNAME and MX
+// targets have to be normalized before they are put into a response.
+func normalizeDomainValue(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("empty domain name")
 	}
-	return ip
+	if !dns.IsFqdn(value) {
+		value = dns.Fqdn(value)
+	}
+	if _, ok := dns.IsDomainName(value); !ok {
+		return "", fmt.Errorf("invalid domain name %q", value)
+	}
+	return value, nil
+}
+
+// parseMXValue parses an MX record value in "<preference> <host>" form.
+func parseMXValue(value string) (uint16, string, error) {
+	parts := strings.Fields(value)
+	if len(parts) != 2 {
+		return 0, "", fmt.Errorf("expected \"<preference> <host>\", got %q", value)
+	}
+	preference, err := strconv.ParseUint(parts[0], 10, 16)
+	if err != nil {
+		return 0, "", fmt.Errorf("invalid preference %q: %v", parts[0], err)
+	}
+	host, err := normalizeDomainValue(parts[1])
+	if err != nil {
+		return 0, "", err
+	}
+	return uint16(preference), host, nil
+}
+
+// parseIP parses a string IPv4 address
+func parseIP(ipStr string) (net.IP, error) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return nil, fmt.Errorf("invalid IPv4 address: %s", ipStr)
+	}
+	ip = ip.To4()
+	if ip == nil {
+		return nil, fmt.Errorf("invalid IPv4 address: %s", ipStr)
+	}
+	return ip, nil
 }
 
 // parseIPv6 parses a string IPv6 address
-func parseIPv6(ipStr string) [16]byte {
-	ip := [16]byte{}
-	parts := strings.Split(ipStr, ":")
-	for i := 0; i < len(parts) && i < 16; i += 2 {
-		var num uint16
-		fmt.Sscanf(parts[i], "%x", &num)
-		ip[i] = byte(num >> 8)
-		ip[i+1] = byte(num)
+func parseIPv6(ipStr string) (net.IP, error) {
+	ip := net.ParseIP(ipStr)
+	if ip == nil || ip.To4() != nil {
+		return nil, fmt.Errorf("invalid IPv6 address: %s", ipStr)
 	}
-	return ip
+	return ip, nil
 }

@@ -226,24 +226,14 @@ sudo systemctl start dnshijacker
 
 ### Using Docker
 
-```dockerfile
-FROM golang:1.25.3-alpine as builder
-WORKDIR /app
-COPY . .
-RUN go build -o dnshijacker
-
-FROM alpine:latest
-COPY --from=builder /app/dnshijacker /usr/local/bin/
-EXPOSE 8080
-CMD ["dnshijacker"]
-```
-
-Build and run:
+The repository ships a multi-stage `Dockerfile` that builds `main.go` + `hijack.go` and produces a `ca-certificates`-enabled runtime image:
 
 ```bash
 docker build -t dnshijacker .
-docker run -p 8080:8080 dnshijacker
+docker run -p 8080:8080 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker
 ```
+
+The image does not bake in `dns_config.json`; mount your own file (as above) or pass `-config` through the entrypoint. Without a config the server logs a warning and forwards every query upstream.
 
 ### Reverse Proxy (nginx)
 
