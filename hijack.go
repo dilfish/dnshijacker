@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -64,7 +65,6 @@ const (
 	maxDNSMessageSize       = 65535
 	maxAPIRequestSize       = 1 << 20
 	maxUpstreamResponseSize = 65535
-	maxUpstreamErrorSize    = 4096
 )
 
 // LoadConfig loads DNS records from a JSON configuration file
@@ -242,6 +242,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 
 // ServeHTTP implements the http.Handler interface
 func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	var dnsQuery []byte
 	var err error
 
@@ -264,17 +265,17 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		dnsQuery, err = extractDNSQueryFromGET(r)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("Invalid query: %v", err), http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Invalid query: %v", err), requestBodyErrorStatus(err))
 			return
 		}
 	} else if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, maxDNSMessageSize)
+		defer r.Body.Close()
 		dnsQuery, err = io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("Failed to read body: %v", err), requestBodyErrorStatus(err))
 			return
 		}
-		defer r.Body.Close()
 	} else {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -310,7 +311,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			response, err = dh.forwardToGoogleDNS(dnsQuery, r.Context())
 			if err != nil {
 				dh.logger.Printf("Error forwarding to Google DNS: %v", err)
-				http.Error(w, fmt.Sprintf("Failed to query DNS: %v", err), http.StatusInternalServerError)
+				http.Error(w, "Failed to query DNS", http.StatusInternalServerError)
 				return
 			}
 		}
@@ -326,7 +327,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Set response headers
 	w.Header().Set("Content-Type", "application/dns-message")
-	w.Header().Set("Cache-Control", "max-age=300")
+	w.Header().Set("Cache-Control", dnsCacheControl(response))
 	w.WriteHeader(http.StatusOK)
 
 	// Write response
@@ -369,13 +370,15 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.C
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorSize))
-		return nil, fmt.Errorf("DNS API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("DNS API returned status %d", resp.StatusCode)
 	}
 
-	responseData, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseSize))
+	responseData, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %v", err)
+	}
+	if len(responseData) > maxUpstreamResponseSize {
+		return nil, fmt.Errorf("DNS API response exceeds %d bytes", maxUpstreamResponseSize)
 	}
 
 	// Parse response
@@ -383,6 +386,22 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.C
 	err = response.Unpack(responseData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DNS response: %v", err)
+	}
+	if ageHeader := resp.Header.Get("Age"); ageHeader != "" {
+		age, ageErr := strconv.ParseUint(strings.TrimSpace(ageHeader), 10, 64)
+		for _, section := range [][]dns.RR{response.Answer, response.Ns, response.Extra} {
+			for _, rr := range section {
+				header := rr.Header()
+				if header.Rrtype == dns.TypeOPT {
+					continue
+				}
+				if ageErr != nil || age >= uint64(header.Ttl) {
+					header.Ttl = 0
+				} else {
+					header.Ttl -= uint32(age)
+				}
+			}
+		}
 	}
 
 	return response, nil
@@ -413,13 +432,14 @@ type APIRecord struct {
 func (dh *DNSHijacker) APIHandler(w http.ResponseWriter, r *http.Request) {
 	// Set JSON response headers
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	origin := dh.allowedOrigin
 	if origin == "" {
 		origin = "*"
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
 	// Handle preflight request
 	if r.Method == http.MethodOptions {
@@ -557,12 +577,34 @@ func (dh *DNSHijacker) handleListAllRecords(w http.ResponseWriter) {
 	})
 }
 
-// handleAPIPost handles POST requests - add or append records
+// Read the entire bounded body before decoding so trailing bytes cannot bypass
+// the size limit or allow a mutation before a later read error.
+func decodeAPIRequest(r *http.Request, req *APIRequest) error {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return fmt.Errorf("request body must be a single JSON object")
+	}
+	return json.Unmarshal(body, req)
+}
+
+func requestBodyErrorStatus(err error) int {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
+// handleAPIPost handles POST requests - add or append records.
 func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 	var req APIRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
+	err := decodeAPIRequest(r, &req)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(requestBodyErrorStatus(err))
 		json.NewEncoder(w).Encode(APIResponse{
 			Success: false,
 			Message: fmt.Sprintf("Invalid request body: %v", err),
@@ -611,9 +653,9 @@ func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 // handleAPIPut handles PUT requests - replace records
 func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
 	var req APIRequest
-	err := json.NewDecoder(r.Body).Decode(&req)
+	err := decodeAPIRequest(r, &req)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(requestBodyErrorStatus(err))
 		json.NewEncoder(w).Encode(APIResponse{
 			Success: false,
 			Message: fmt.Sprintf("Invalid request body: %v", err),
@@ -747,8 +789,8 @@ func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
 	if queryParam == "" {
 		return nil, fmt.Errorf("missing 'dns' query parameter")
 	}
-	if len(queryParam) > 100000 {
-		return nil, fmt.Errorf("'dns' query parameter is too large")
+	if len(queryParam) > base64.URLEncoding.EncodedLen(maxDNSMessageSize) {
+		return nil, &http.MaxBytesError{Limit: maxDNSMessageSize}
 	}
 
 	// Decode from base64url
@@ -759,6 +801,9 @@ func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
 	dnsQuery, err := base64.URLEncoding.DecodeString(queryParam)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode base64: %v", err)
+	}
+	if len(dnsQuery) > maxDNSMessageSize {
+		return nil, &http.MaxBytesError{Limit: maxDNSMessageSize}
 	}
 
 	return dnsQuery, nil

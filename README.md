@@ -12,7 +12,7 @@ A DNS over HTTP (DoH) proxy in Go with optional record hijacking. Queries that m
 - **Configurable Upstream**: Point `dnsApi` at any RFC 8484 endpoint
 - **CORS Enabled**: Allows cross-origin requests for browser-based DNS clients
 - **Health Check Endpoint**: Built-in `/health` endpoint for monitoring
-- **Production Ready**: Includes proper error handling and logging
+- **Suitable for Controlled Environments**: Includes input validation, optional API authentication and graceful shutdown; deployments still need access controls and TLS termination
 
 ## Build
 
@@ -25,18 +25,20 @@ go build -o dnshijacker
 ```bash
 ./dnshijacker                                   # hijacking on, reads dns_config.json
 ./dnshijacker -config /path/to/config.json -port :9999
-./dnshijacker -hijack=false                     # pure proxy; /api/records stays available
+./dnshijacker -hijack=false                     # pure proxy; independent management listener remains enabled
+./dnshijacker -admin-address ""                 # disable the management listener
 ./dnshijacker -api-token "$DNSHIJACKER_API_TOKEN" -cors-origin https://admin.example.com
 ```
 
-The server will start on `http://localhost:8080` by default.
+DNS and health endpoints listen on `:8080` by default. The records API uses a separate management listener at `127.0.0.1:8081`; it is never registered on the DNS listener. Changing `-port` does not change the management address. All enabled listeners must bind successfully before either server starts serving. On a shutdown signal or server failure, both servers shut down gracefully together.
 
 | Flag | Default | Description |
 |---|---|---|
 | `-config` | `dns_config.json` | Path to the DNS record configuration file |
-| `-port` | `:8080` | Listen address |
+| `-port` | `:8080` | DNS and health listen address; does not change the management port |
+| `-admin-address` | `127.0.0.1:8081` | Separate records API listen address; an empty string disables it |
 | `-hijack` | `true` | Load records from the config file; set `false` to run as a pure proxy |
-| `-api-token` | empty | Require `Authorization: Bearer <token>` for `/api/records`; set this in exposed deployments |
+| `-api-token` | empty | Require `Authorization: Bearer <token>` for `/api/records`; mandatory for non-loopback management bindings |
 | `-cors-origin` | `*` | Allowed CORS origin for DNS and records endpoints; restrict this in exposed deployments |
 
 ## API Endpoints
@@ -50,11 +52,7 @@ The server will start on `http://localhost:8080` by default.
 Send a DNS message (wire format) in the request body:
 
 ```bash
-curl -X POST \
-  --data-binary @query.bin \
-  -H "Content-Type: application/dns-message" \
-  http://localhost:8080/dns-query \
-  --output response.bin
+curl -X POST --data-binary @query.bin -H "Content-Type: application/dns-message" http://localhost:8080/dns-query --output response.bin
 ```
 
 #### GET Request
@@ -81,17 +79,19 @@ Response:
 
 ### Records API
 
-**Endpoint**: `/api/records` (always registered, independent of `-hijack`)
+**Endpoint**: `http://127.0.0.1:8081/api/records` by default, on the independent management listener. It is independent of `-hijack` and unavailable when `-admin-address ""` disables that listener.
 
 Supports `GET` (list/query), `POST` (append), `PUT` (replace) and `DELETE`.
 See [API_DOCS.md](API_DOCS.md) for the full reference.
 
 ```bash
-curl http://localhost:8080/api/records
-curl -X POST http://localhost:8080/api/records -d '{"name":"dev.example.com","type":"A","values":["127.0.0.1"]}'
+curl http://127.0.0.1:8081/api/records
+curl -X POST http://127.0.0.1:8081/api/records -H "Content-Type: application/json" -d '{"name":"dev.example.com","type":"A","values":["127.0.0.1"]}'
 ```
 
-Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json`.
+These examples use the default local listener without a token. When `-api-token` is configured, include `-H "Authorization: Bearer $DNSHIJACKER_API_TOKEN"` on API requests. Non-loopback management bindings require a token. Use a TLS reverse proxy for remote access.
+
+Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json` when hijacking is enabled.
 
 ## Using with dig
 
@@ -167,7 +167,9 @@ req.end();
 1. **`DNSHijacker.ServeHTTP`** (`hijack.go`): DoH handler behind `/dns-query`
    - CORS headers, GET (`?dns=`) and POST (`application/dns-message`) parsing
    - Looks up hijacked records, otherwise forwards to the configured upstream
-   - Serializes the response with `Cache-Control: max-age=300`
+   - Sets `Cache-Control: max-age=<minimum TTL>` for successful answers, using all ordinary records in Answer, Authority and Additional; OPT is ignored
+   - Zero TTL, truncated responses, errors, NXDOMAIN and NODATA use `Cache-Control: no-store`
+   - Upstream HTTP `Age` reduces record TTLs before the response and cache lifetime are calculated; there is no in-memory query cache
 
 2. **Record store**: `map["fqdn:TYPE"][]DNSRecord` guarded by a `sync.RWMutex`
    - `LoadConfig` reads the JSON config file at startup
@@ -182,13 +184,13 @@ req.end();
 4. **`forwardToGoogleDNS`**: POSTs the original wire query to the `dnsApi` endpoint
    (name is historical; the endpoint is configurable)
 
-5. **`APIHandler`**: `/api/records` CRUD endpoint
+5. **`APIHandler`**: `/api/records` CRUD endpoint on the optional, separate management listener
 
 6. **`healthCheckHandler`**: `/health` service status
 
 ## Configuration
 
-Three flags control startup: `-config`, `-port` and `-hijack` (see [Run](#run)). The config file is a JSON object:
+Startup flags include `-config`, `-port`, `-admin-address`, `-hijack`, `-api-token` and `-cors-origin` (see [Run](#run)). The config file is a JSON object:
 
 ```json
 {
@@ -227,14 +229,15 @@ Test coverage:
 - Lightweight HTTP server using Go's standard library
 - Minimal overhead for query forwarding
 - Connection pooling through HTTP client
-- Response caching support with Cache-Control headers
+- TTL-based HTTP Cache-Control headers; no in-memory query cache
 
 ## Security Considerations
 
-1. **HTTPS**: All queries are forwarded to Google's DNS over HTTPS
-2. **CORS**: Currently allows all origins - consider restricting in production
+1. **HTTPS**: Unmatched queries use the configured upstream DoH endpoint (Google by default); terminate client-facing TLS at a reverse proxy
+2. **CORS**: Defaults to all origins; use `-cors-origin` to restrict browser access. CORS is not authentication
 3. **Input Validation**: Validates DNS query format
 4. **Error Handling**: Graceful error responses without exposing internals
+5. **Management API**: Defaults to loopback; disable with `-admin-address ""` if unused. Non-loopback bindings require `-api-token`; use TLS for remote access
 
 ## Production Deployment
 
@@ -268,14 +271,29 @@ sudo systemctl start dnshijacker
 
 ### Using Docker
 
-The repository ships a multi-stage `Dockerfile` that builds `main.go` + `hijack.go` and produces a `ca-certificates`-enabled runtime image:
+The repository ships a multi-stage `Dockerfile` that builds the Go package and produces a `ca-certificates`-enabled runtime image:
 
 ```bash
 docker build -t dnshijacker .
-docker run -p 8080:8080 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker
+docker run --name dnshijacker -d -p 8080:8080 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker
 ```
 
 The image does not bake in `dns_config.json`; mount your own file (as above) or pass `-config` through the entrypoint. Without a valid config the server refuses to start; use `-hijack=false` to explicitly run as a pure proxy.
+
+The default admin address is the container's loopback interface. Publishing port 8081 alone cannot reach it; access it locally with `docker exec` (the Alpine runtime includes `wget`):
+
+```bash
+docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
+```
+
+To reach the API from the Docker host, explicitly bind it to `0.0.0.0:8081`, configure a token, and publish it only on host loopback:
+
+```bash
+docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
+```
+
+For remote administration, put a TLS reverse proxy in front of the host's loopback management port and preserve the Authorization header. The nginx example below exposes DoH only.
 
 ### Reverse Proxy (nginx)
 
@@ -298,7 +316,7 @@ server {
 
 1. No wildcard records; CNAME chains resolve local targets only. External targets return aliases without upstream expansion.
 2. Records added through the API are kept in memory and lost on restart; `dns_config.json` is never rewritten
-3. `/api/records` has no authentication and CORS allows every origin — put it behind a reverse proxy with auth before exposing it
+3. API bearer authentication is optional on loopback and mandatory for non-loopback bindings; there is no built-in TLS or role-based authorization
 4. No query caching (relies on HTTP Cache-Control headers) and no rate limiting
 5. Single instance only (no clustering support)
 6. No EDNS(0)/DNSSEC handling: hijacked answers carry no OPT record and no SOA
@@ -318,10 +336,11 @@ server {
 
 ### Server won't start
 
-Check if port 8080 is already in use:
+Check whether either enabled listener's port is already in use (defaults: 8080 and 8081). A bind failure on either prevents both servers from serving:
 
 ```bash
 lsof -i :8080
+lsof -i :8081
 ```
 
 ### DNS queries failing

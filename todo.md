@@ -2,9 +2,9 @@
 
 ## P0：安全与资源保护
 
-- [ ] 为 `/api/records` 增加认证和授权
+- [x] 为 `/api/records` 增加认证和授权
   - [x] 支持 API Token（`-api-token`）
-  - [ ] 管理接口默认仅监听回环地址，或使用独立管理端口
+  - [x] 管理接口独立监听 `127.0.0.1:8081`；非回环地址要求 Token，可通过 `-admin-address=""` 关闭
   - [x] 将 CORS 改为可配置来源（`-cors-origin`）
 - [x] 限制入站请求体大小
   - [x] DNS POST 使用 `http.MaxBytesReader`
@@ -73,9 +73,9 @@
   - [ ] 限制最大条目数
   - [ ] 记录变更时清理相关缓存
   - [ ] 谨慎处理 NXDOMAIN 和其他失败响应缓存
-- [ ] 使 HTTP `Cache-Control` 与 DNS TTL 一致
-  - [ ] 根据响应中适用的最小 TTL 生成缓存时间
-  - [ ] 为负响应采用保守缓存策略
+- [x] 使 HTTP `Cache-Control` 与 DNS TTL 一致
+  - [x] 根据响应中适用的最小 TTL 生成缓存时间，忽略 OPT，上游 Age 折减 TTL
+  - [x] 负响应、错误、截断、空答案和零 TTL 使用 `no-store`
 - [ ] 增加 metrics
   - [ ] 总请求数、本地命中数、上游转发数
   - [ ] 上游失败数和请求延迟
@@ -87,19 +87,19 @@
 
 ## 工程化与部署
 
-- [ ] 增加 CI
-  - [ ] `go test ./...`
-  - [ ] `go test -race ./...`
-  - [ ] `go vet ./...`
-- [ ] 补充测试
-  - [ ] 超大请求体
-  - [ ] 上游超时和请求取消
-  - [ ] 超大上游响应
+- [x] 增加 CI
+  - [x] `go test ./...`
+  - [x] `go test -race ./...`
+  - [x] `go vet ./...`
+- [x] 补充测试
+  - [x] 超大请求体
+  - [x] 上游超时和请求取消
+  - [x] 超大上游响应
   - [x] 非法记录输入
   - [x] 空 Question 和多 Question
-  - [ ] API 认证和权限
+  - [x] API 认证和权限
   - [x] 并发读写和原子替换
-  - [ ] Fuzz testing
+  - [x] Fuzz testing（DNS wire 解析和 DoH GET 解码；CI 限时运行）
 - [ ] 改进 Docker 镜像
   - [ ] 固定 Alpine 版本或 digest，不使用 `alpine:latest`
   - [ ] 使用非 root 用户运行
@@ -108,7 +108,7 @@
 - [ ] 修正文档中的 DoH 使用示例
   - [ ] 不再展示普通 `dig` 直接访问 HTTP DoH 的不可运行用法
   - [ ] 优先提供可运行的 curl、Python 或 Go 示例
-- [ ] 调整 README 的 “Production Ready” 表述，或先补齐认证、限流、资源限制和服务生命周期管理
+- [x] 调整 README 的 “Production Ready” 表述为受控环境适用，并说明管理端口及访问控制要求
 
 ## 推荐实施顺序
 

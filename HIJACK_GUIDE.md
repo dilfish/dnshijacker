@@ -127,8 +127,11 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 
 ### 3. 指定端口
 
+`-port` 只更改 DNS 和健康检查端口，不改变管理端口。管理 API 默认独立监听 `127.0.0.1:8081`，DNS listener 不注册 `/api/records`；使用 `-admin-address` 更改管理地址，传入空字符串可关闭管理 listener：
+
 ```bash
 ./dnshijacker -port :9999
+./dnshijacker -admin-address ""
 ```
 
 ### 4. 不启用劫持
@@ -137,7 +140,9 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 ./dnshijacker -hijack=false
 ```
 
-此时不读取配置文件，所有 DNS 查询都转发到 `dnsApi` 上游（默认 Google DNS）。`/api/records` 与 `-hijack` 无关，关闭劫持后依然可用，但通过它添加的记录不会影响查询结果。
+此时不读取配置文件，所有 DNS 查询都转发到 `dnsApi` 上游（默认 Google DNS）。`/api/records` 与 `-hijack` 无关，管理 listener 启用时仍可使用，但通过它添加的记录不会影响查询结果。
+
+所有启用的 listener 都成功绑定后才开始提供服务；任一绑定失败都会终止启动。收到退出信号或任一 server 运行失败时，两个 server 共同优雅关闭。
 
 ## 测试劫持功能
 
@@ -341,16 +346,21 @@ chmod +x example_client.sh
 - 劫持检查使用哈希表，O(1) 时间复杂度
 - 线程安全：使用 RWMutex 进行并发控制
 - 零转发开销：找到匹配的记录时不需要网络请求
+- 成功答案的 `Cache-Control: max-age` 取 Answer、Authority、Additional 中所有普通 RR 的最小 TTL，忽略 OPT；零 TTL、截断、错误、NXDOMAIN 和 NODATA 均为 `no-store`
+- 上游 HTTP `Age` 会折减响应记录的 TTL，再据此计算 HTTP 缓存有效期；目前没有内存查询缓存
 
 ## 安全考虑
 
 1. **配置文件权限**：确保配置文件只能被授权用户读取
 2. **输入验证**：IP 地址和域名在构造响应前会经过校验，非法值被跳过并记日志
 3. **日志信息**：包含所有查询和转发的详细日志
-4. **CORS 头**：仍然允许所有来源（可根据需要限制）
-5. **API 无鉴权**：`/api/records` 可以任意增删改记录，且变更只存在内存里（重启丢失）。对外暴露前请放在带鉴权的反向代理之后
+4. **CORS 头**：默认允许所有来源，可用 `-cors-origin` 限制；CORS 不能代替鉴权
+5. **API 鉴权**：管理 API 默认仅监听 `127.0.0.1:8081`，可用 `-api-token` 启用 Bearer 鉴权，请求需携带 `Authorization: Bearer <token>`。非 loopback 绑定必须配置 token，否则拒绝启动；远程访问应经过 TLS 反向代理。无需管理 API 时使用 `-admin-address ""` 关闭
+6. **变更持久化**：API 变更只存在内存里，重启丢失，重要记录应写入配置文件
 
 ## 生产部署
+
+本服务适用于受控环境；部署时需配置访问控制与 TLS 终止。
 
 ### Docker 部署
 
@@ -359,10 +369,25 @@ chmod +x example_client.sh
 docker build -t dnshijacker .
 
 # 运行容器（挂载配置文件；-hijack 默认为 true）
-docker run -d -p 8080:8080 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker
+docker run --name dnshijacker -d -p 8080:8080 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker
 ```
 
 容器内工作目录是 `/app`，默认读取 `/app/dns_config.json`；也可以用 `-config /path/to/file` 指定其他路径。
+
+默认管理 listener 绑定容器 loopback，单独发布 8081 端口无法访问它。可以通过 `docker exec` 在容器内访问（Alpine 运行镜像自带 `wget`）：
+
+```bash
+docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
+```
+
+若需从宿主机访问，显式绑定 `0.0.0.0:8081` 并配置 token，同时仅映射到宿主机 loopback：
+
+```bash
+docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
+```
+
+远程管理应通过 TLS 反向代理转发至宿主机 `127.0.0.1:8081`，并保留 Authorization 请求头。下方 Nginx 示例只代理 DoH。
 
 ### Systemd 服务
 

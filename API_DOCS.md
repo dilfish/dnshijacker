@@ -4,7 +4,8 @@
 
 ## 概述
 
-API 端点为 `/api/records`，**始终注册**，与 `-hijack` 开关无关：即使关闭劫持也可以用它查看和预置记录（关闭劫持时这些记录不影响查询结果）。支持以下操作：
+API 端点为 `/api/records`，仅注册在独立的管理 listener 上，默认地址为 `127.0.0.1:8081`；DNS listener 不注册此端点。管理 listener 可通过 `-admin-address ""` 关闭。API 与 `-hijack` 开关无关：管理 listener 启用时，即使关闭劫持也可以查看和预置记录（关闭劫持时这些记录不影响查询结果）。支持以下操作：
+
 - **GET** - 查询 DNS 记录
 - **POST** - 添加 DNS 记录
 - **PUT** - 覆盖 DNS 记录
@@ -14,10 +15,39 @@ API 端点为 `/api/records`，**始终注册**，与 `-hijack` 开关无关：�
 
 ```bash
 ./dnshijacker                 # -hijack 默认为 true
-./dnshijacker -port :9999     # 指定端口
+./dnshijacker -port :9999     # 只更改 DNS 和健康检查端口，管理端口仍为 8081
+./dnshijacker -admin-address 127.0.0.1:9998 # 更改管理地址
+./dnshijacker -admin-address "" # 关闭管理 listener
 ```
 
-服务器会在 `http://localhost:8080` 启动，API 端点为 `http://localhost:8080/api/records`。
+DNS 和健康检查默认在 `:8080` 监听，API 端点默认为 `http://127.0.0.1:8081/api/records`。所有启用的 listener 成功绑定后才开始提供服务，任一绑定失败都会终止启动；退出信号或任一 server 运行失败会触发两个 server 共同优雅关闭。
+
+### 鉴权与访问范围
+
+默认管理 listener 只绑定 loopback，未设置 token。使用 `-api-token` 启用鉴权后，API 请求需携带 `Authorization: Bearer <token>`；非 loopback 绑定必须配置 token，否则拒绝启动。下文未带鉴权的示例适用于默认本地配置，配置 token 后需为每次请求添加该请求头（Python 和 JavaScript 示例同样如此）：
+
+```bash
+./dnshijacker -api-token "$DNSHIJACKER_API_TOKEN"
+curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
+```
+
+远程访问应通过 TLS 反向代理，并保留 Authorization 请求头。
+
+### Docker 管理访问
+
+默认管理地址绑定容器 loopback，单独映射端口无法访问；可用 `docker exec` 在运行中的容器内本地访问（以下假定容器名为 `dnshijacker`，Alpine 运行镜像自带 `wget`）：
+
+```bash
+docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
+```
+
+若需宿主机访问，应显式绑定 `0.0.0.0:8081` 并配置 token，仅发布到宿主机 loopback：
+
+```bash
+docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+```
+
+远程管理再通过 TLS 反向代理访问宿主机 `127.0.0.1:8081`。
 
 ## API 响应格式
 
@@ -42,7 +72,7 @@ GET /api/records
 
 **cURL 示例**：
 ```bash
-curl -X GET "http://localhost:8080/api/records"
+curl -X GET "http://localhost:8081/api/records"
 ```
 
 同一个「域名 + 类型」可能存在多条记录（`POST` 是追加语义）。列表接口会把它们**合并成一条**返回：
@@ -87,12 +117,13 @@ GET /api/records?name=example.com&type=A
 ```
 
 **参数**：
+
 - `name` (必须) - 域名
 - `type` (必须) - DNS 记录类型 (A, AAAA, CNAME, TXT, MX)
 
 **cURL 示例**：
 ```bash
-curl -X GET "http://localhost:8080/api/records?name=example.com&type=A"
+curl -X GET "http://localhost:8081/api/records?name=example.com&type=A"
 ```
 
 **响应示例** (成功)：
@@ -135,6 +166,7 @@ Content-Type: application/json
 ```
 
 **请求体参数**：
+
 - `name` (必须) - 域名
 - `type` (必须) - DNS 记录类型
 - `ttl` (可选) - 生存时间，默认 300 秒
@@ -142,14 +174,7 @@ Content-Type: application/json
 
 **cURL 示例**：
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "newhost.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.100"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"newhost.example.com","type":"A","ttl":300,"values":["192.168.1.100"]}'
 ```
 
 **响应示例** (成功)：
@@ -194,18 +219,11 @@ Content-Type: application/json
 ```
 
 **说明**：
-PUT 会先删除旧记录，再添加新记录。如果记录不存在，会创建新记录。
+PUT 校验成功后在一次写锁内原子替换旧记录；失败时保留旧记录。如果记录不存在，会创建新记录。
 
 **cURL 示例**：
 ```bash
-curl -X PUT "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "example.com",
-    "type": "A",
-    "ttl": 600,
-    "values": ["192.168.1.200", "192.168.1.201"]
-  }'
+curl -X PUT "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"example.com","type":"A","ttl":600,"values":["192.168.1.200","192.168.1.201"]}'
 ```
 
 **响应示例**：
@@ -232,12 +250,13 @@ DELETE /api/records?name=example.com&type=A
 ```
 
 **参数**：
+
 - `name` (必须) - 域名
 - `type` (必须) - DNS 记录类型
 
 **cURL 示例**：
 ```bash
-curl -X DELETE "http://localhost:8080/api/records?name=example.com&type=A"
+curl -X DELETE "http://localhost:8081/api/records?name=example.com&type=A"
 ```
 
 **响应示例** (成功)：
@@ -265,66 +284,31 @@ curl -X DELETE "http://localhost:8080/api/records?name=example.com&type=A"
 ### A 记录 (IPv4)
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.1"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"example.com","type":"A","ttl":300,"values":["192.168.1.1"]}'
 ```
 
 ### AAAA 记录 (IPv6)
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "example.com",
-    "type": "AAAA",
-    "ttl": 300,
-    "values": ["2001:db8::1"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"example.com","type":"AAAA","ttl":300,"values":["2001:db8::1"]}'
 ```
 
 ### CNAME 记录 (别名)
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "alias.example.com",
-    "type": "CNAME",
-    "ttl": 300,
-    "values": ["example.com"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"alias.example.com","type":"CNAME","ttl":300,"values":["example.com"]}'
 ```
 
 ### TXT 记录
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "example.com",
-    "type": "TXT",
-    "ttl": 300,
-    "values": ["v=spf1 include:_spf.example.com ~all"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"example.com","type":"TXT","ttl":300,"values":["v=spf1 include:_spf.example.com ~all"]}'
 ```
 
 ### MX 记录 (邮件交换)
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "example.com",
-    "type": "MX",
-    "ttl": 300,
-    "values": ["10 mail.example.com", "20 mail2.example.com"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"example.com","type":"MX","ttl":300,"values":["10 mail.example.com","20 mail2.example.com"]}'
 ```
 
 ## 完整工作流程示例
@@ -332,45 +316,31 @@ curl -X POST "http://localhost:8080/api/records" \
 ### 1. 列出所有记录
 
 ```bash
-curl "http://localhost:8080/api/records"
+curl "http://localhost:8081/api/records"
 ```
 
 ### 2. 添加新 A 记录
 
 ```bash
-curl -X POST "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "dev.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.50"]
-  }'
+curl -X POST "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"dev.example.com","type":"A","ttl":300,"values":["192.168.1.50"]}'
 ```
 
 ### 3. 查询特定记录
 
 ```bash
-curl "http://localhost:8080/api/records?name=dev.example.com&type=A"
+curl "http://localhost:8081/api/records?name=dev.example.com&type=A"
 ```
 
 ### 4. 更新记录 (更改 IP)
 
 ```bash
-curl -X PUT "http://localhost:8080/api/records" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "dev.example.com",
-    "type": "A",
-    "ttl": 300,
-    "values": ["192.168.1.51"]
-  }'
+curl -X PUT "http://localhost:8081/api/records" -H "Content-Type: application/json" -d '{"name":"dev.example.com","type":"A","ttl":300,"values":["192.168.1.51"]}'
 ```
 
 ### 5. 删除记录
 
 ```bash
-curl -X DELETE "http://localhost:8080/api/records?name=dev.example.com&type=A"
+curl -X DELETE "http://localhost:8081/api/records?name=dev.example.com&type=A"
 ```
 
 ## Python 示例
@@ -380,7 +350,7 @@ curl -X DELETE "http://localhost:8080/api/records?name=dev.example.com&type=A"
 import requests
 import json
 
-API_URL = "http://localhost:8080/api/records"
+API_URL = "http://localhost:8081/api/records"
 
 # 1. 列出所有记录
 response = requests.get(API_URL)
@@ -418,7 +388,7 @@ print("Deleted record:", response.json())
 ## Node.js/JavaScript 示例
 
 ```javascript
-const API_URL = "http://localhost:8080/api/records";
+const API_URL = "http://localhost:8081/api/records";
 
 // 1. 列出所有记录
 fetch(API_URL)
@@ -500,12 +470,12 @@ fetch(API_URL + "?name=api.example.com&type=A", {
 
 ## CORS 支持
 
-API 已启用 CORS，支持所有来源的跨域请求。响应头包含：
+API 默认允许所有来源的跨域请求，可用 `-cors-origin https://admin.example.com` 限制来源。CORS 不代替 Bearer 鉴权。默认响应头包含：
 
 ```
 Access-Control-Allow-Origin: *
 Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS
-Access-Control-Allow-Headers: Content-Type
+Access-Control-Allow-Headers: Content-Type, Authorization
 ```
 
 ## 日志输出
@@ -520,8 +490,8 @@ Access-Control-Allow-Headers: Content-Type
 
 ## 限制
 
-- API 始终可用，与 `-hijack` 开关无关
-- **变更只保存在内存中**：重启进程后全部丢失，并重新加载 `dns_config.json`；API 不会回写配置文件
+- API 仅在管理 listener 启用时可用，与 `-hijack` 开关无关；`-admin-address ""` 会关闭管理 listener
+- **变更只保存在内存中**：重启进程后全部丢失；启用劫持时重新加载 `dns_config.json`，API 不会回写配置文件
 - 名称和类型参数会自动规范化（小写/大写）
 - 同一个「域名 + 类型」可以有多个值，`POST` 是追加、`PUT` 是覆盖
 - TTL 的默认值为 300 秒
@@ -542,12 +512,14 @@ Access-Control-Allow-Headers: Content-Type
 
 CNAME 链最多包含 16 个别名；循环或超长链返回 SERVFAIL。显式 CNAME 查询只返回所查询的别名。空 Question 或多 Question 查询返回 FORMERR。
 
-这样可以选择性地劫持某些域名，其他域名正常转发。关闭劫持（`-hijack=false`）时上述第 1 步不生效，所有查询都会转发。
+这样可以选择性地劫持某些域名，其他域名正常转发。关闭劫持（`-hijack=false`）时本地记录和 CNAME 均不参与解析，所有查询都会转发。
+
+DoH 成功答案的 `Cache-Control: max-age` 使用 Answer、Authority、Additional 中所有普通 RR 的最小 TTL，忽略 OPT。零 TTL、截断、错误、NXDOMAIN 和 NODATA 均返回 `no-store`。上游 HTTP `Age` 会折减记录 TTL，再计算 HTTP 缓存有效期。目前没有内存查询缓存；此规则与 API 记录列表展示的最大 TTL 无关。
 
 ## 安全建议
 
-1. API 没有鉴权，且 CORS 允许所有来源；对外暴露前请放在带鉴权的反向代理之后，或用防火墙限制来源
-2. 使用 HTTPS 加密传输
+1. 管理 API 默认只监听 loopback；可配置 `-api-token` 启用 Bearer 鉴权，非 loopback 绑定必须配置 token；无需 API 时用 `-admin-address ""` 关闭
+2. 远程访问使用 TLS 反向代理加密传输，并限制来源；通过 `-cors-origin` 限制浏览器跨域来源
 3. 变更不持久化，重要记录请写进 `dns_config.json` 而不是只通过 API 添加
 4. 记录所有 API 操作用于审计
 
@@ -555,8 +527,9 @@ CNAME 链最多包含 16 个别名；循环或超长链返回 SERVFAIL。显式 
 
 ### API 端点不可用
 
-- API 与 `-hijack` 无关，端点始终注册；先确认进程在监听、端口和路径正确（`/api/records`）
-- 检查服务器日志中的 `main.go: API endpoints available at ...` 消息
+- API 与 `-hijack` 无关；确认未通过 `-admin-address ""` 关闭管理 listener，并检查管理地址和路径（默认 `127.0.0.1:8081/api/records`）；`-port` 只修改 DNS 端口
+- 检查启动日志和监听状态：任一启用的 listener 绑定失败会导致整体启动失败；非 loopback 管理地址未配置 token 也会拒绝启动
+- 配置 token 后请求需携带正确的 Authorization 请求头；容器默认 loopback 绑定需通过 `docker exec` 访问，或按上文显式修改绑定并配置 token、宿主机 loopback 端口映射
 
 ### 记录未被应用
 
