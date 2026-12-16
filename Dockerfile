@@ -9,7 +9,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 # Copy source code (every .go file that makes up the main package)
-COPY main.go hijack.go ./
+COPY *.go ./
 
 # Build the application
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dnshijacker .

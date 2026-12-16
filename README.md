@@ -171,7 +171,7 @@ req.end();
 
 2. **Record store**: `map["fqdn:TYPE"][]DNSRecord` guarded by a `sync.RWMutex`
    - `LoadConfig` reads the JSON config file at startup
-   - `AddRecord` / `GetRecords` / `DeleteRecordByNameAndType` back the API
+   - `AddRecord` / `ReplaceRecord` validate changes before committing them; `GetRecords` returns a deep copy
 
 3. **`BuildDNSResponse`**: turns stored records into DNS answers
    - A/AAAA values are validated as IPv4/IPv6 addresses
@@ -201,7 +201,10 @@ Three flags control startup: `-config`, `-port` and `-hijack` (see [Run](#run)).
 
 - `dnsApi` is optional; it defaults to Google DNS.
 - Records support `A`, `AAAA`, `CNAME`, `TXT` and `MX`; an `MX` value is `"<preference> <host>"`.
-- Matching is exact on name + type: no wildcards, and a configured CNAME is only answered for `CNAME` queries.
+- Matching uses name + type, without wildcards. If no direct record exists, queries can follow local CNAME records, including A/AAAA queries. Local targets are included in the answer; external targets return the CNAME chain for the client's resolver to follow. Chains are limited to 16 aliases; cycles or longer chains return SERVFAIL. Explicit CNAME queries return just the queried alias.
+- Configuration and API writes share validation: supported types only, valid names and values, TTL at most 2147483647, at most 256 values per record and 10000 values in the store. Duplicate values and CNAME coexistence with other types are rejected. Configuration TTL 0 is preserved; the API continues to default TTL 0 to 300.
+- Invalid or missing configuration prevents startup when hijacking is enabled. A failed reload preserves the last valid configuration. With `-hijack=false`, configuration loading is skipped and API records do not affect DNS responses.
+- `/health` and `/healthz` report process health. `/readyz` reports whether initialization succeeded, including pure proxy mode; it does not probe the upstream resolver.
 
 ## Testing
 
@@ -272,7 +275,7 @@ docker build -t dnshijacker .
 docker run -p 8080:8080 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker
 ```
 
-The image does not bake in `dns_config.json`; mount your own file (as above) or pass `-config` through the entrypoint. Without a config the server logs a warning and forwards every query upstream.
+The image does not bake in `dns_config.json`; mount your own file (as above) or pass `-config` through the entrypoint. Without a valid config the server refuses to start; use `-hijack=false` to explicitly run as a pure proxy.
 
 ### Reverse Proxy (nginx)
 
@@ -293,7 +296,7 @@ server {
 
 ## Limitations
 
-1. Match is exact on name + type: no wildcard records, and a hijacked CNAME is not expanded for A/AAAA queries
+1. No wildcard records; CNAME chains resolve local targets only. External targets return aliases without upstream expansion.
 2. Records added through the API are kept in memory and lost on restart; `dns_config.json` is never rewritten
 3. `/api/records` has no authentication and CORS allows every origin — put it behind a reverse proxy with auth before exposing it
 4. No query caching (relies on HTTP Cache-Control headers) and no rate limiting

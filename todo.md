@@ -2,7 +2,7 @@
 
 ## P0：安全与资源保护
 
-- [x] 为 `/api/records` 增加认证和授权
+- [ ] 为 `/api/records` 增加认证和授权
   - [x] 支持 API Token（`-api-token`）
   - [ ] 管理接口默认仅监听回环地址，或使用独立管理端口
   - [x] 将 CORS 改为可配置来源（`-cors-origin`）
@@ -10,7 +10,7 @@
   - [x] DNS POST 使用 `http.MaxBytesReader`
   - [x] API POST/PUT 使用请求体大小限制
   - [x] 限制 GET `dns` 参数长度
-  - [ ] 限制记录数量、单个值长度和 TXT 总长度
+  - [x] 限制记录数量、单个值长度和 TXT 总长度
 - [x] 限制上游 DNS 响应大小
   - [x] 使用 `io.LimitReader`
   - [x] 限制错误响应体读取大小
@@ -24,47 +24,47 @@
 
 ## P1：配置与 DNS 数据正确性
 
-- [ ] 统一校验配置文件和 API 写入的 DNS 记录
-  - [ ] 校验支持的记录类型：A、AAAA、CNAME、TXT、MX
-  - [ ] 校验域名格式
-  - [ ] 校验 A/AAAA 地址
-  - [ ] 校验 CNAME/MX 目标及 MX preference
-  - [ ] 校验 TXT 长度、空值和记录数量
-  - [ ] 校验 TTL 范围
-  - [ ] 拒绝重复或无效值
-  - [ ] 配置加载和 API 写入共用 `validateDNSRecord`
-- [ ] 修复配置加载失败时的静默 fail-open 行为
-  - [ ] `-hijack=true` 时配置不存在或解析失败应终止启动，或提供严格模式
-  - [ ] 增加配置就绪状态
-  - [ ] 区分 `/healthz`（进程存活）和 `/readyz`（服务就绪）
-- [ ] 明确 CNAME 处理语义
-  - [ ] 决定是否允许 A/AAAA 查询命中本地 CNAME
-  - [ ] 如继续解析 CNAME 目标，增加最大链长和循环检测
-  - [ ] 增加 CNAME 查询行为测试
-- [ ] 正确处理 DNS Question
-  - [ ] 空 Question 返回 `FORMERR`
-  - [ ] 多 Question 明确拒绝或完整处理
-  - [ ] 增加对应测试
-- [ ] 处理本地记录存在但所有值非法的情况
-  - [ ] 优先在写入阶段拒绝非法记录
-  - [ ] 构造响应后没有有效 Answer 时返回明确错误或回退上游
+- [x] 统一校验配置文件和 API 写入的 DNS 记录
+  - [x] 校验支持的记录类型：A、AAAA、CNAME、TXT、MX
+  - [x] 校验域名格式
+  - [x] 校验 A/AAAA 地址
+  - [x] 校验 CNAME/MX 目标及 MX preference
+  - [x] 校验 TXT 长度、空值和记录数量（空 TXT 是合法记录，保留支持）
+  - [x] 校验 TTL 范围
+  - [x] 拒绝重复或无效值
+  - [x] 配置加载和 API 写入共用 `validateDNSRecord`
+- [x] 修复配置加载失败时的静默 fail-open 行为
+  - [x] `-hijack=true` 时配置不存在或解析失败终止启动
+  - [x] 增加配置就绪状态
+  - [x] 区分 `/healthz`（进程存活）和 `/readyz`（初始化完成，不探测上游）
+- [x] 明确 CNAME 处理语义
+  - [x] A/AAAA 等查询允许命中本地 CNAME
+  - [x] 本地目标继续解析；最多 16 个别名，循环返回 SERVFAIL；外部目标仅返回别名链
+  - [x] 增加 CNAME 查询行为测试
+- [x] 正确处理 DNS Question
+  - [x] 空 Question 返回 `FORMERR`
+  - [x] 多 Question 返回 `FORMERR`
+  - [x] 增加对应测试
+- [x] 处理本地记录存在但所有值非法的情况
+  - [x] 在写入阶段拒绝非法记录
+  - [x] 构造响应后没有有效 Answer 时返回 SERVFAIL
 
 ## P1：并发与状态一致性
 
-- [ ] 让 PUT 替换操作原子化
-  - [ ] 增加单次持有写锁的 `ReplaceRecord` 方法
-  - [ ] 避免“删除旧记录”和“添加新记录”之间的短暂空窗
-- [ ] 避免 `GetRecords` 返回内部 slice
-  - [ ] 返回 `DNSRecord` 和 `Values` 的深拷贝
-  - [ ] 增加并发读写测试
-- [ ] 缩短列表接口持锁时间
-  - [ ] 锁内只构造记录快照
-  - [ ] 释放锁后再排序和编码 JSON
-- [ ] 优化配置加载锁粒度
-  - [ ] 锁外读取和解析配置
-  - [ ] 构造完成后一次性替换 records map 和上游配置
-- [ ] 将二进制 DNS 请求改用 `bytes.NewReader`
-  - [ ] 避免 `string(dnsQuery)` 产生额外内存分配
+- [x] 让 PUT 替换操作原子化
+  - [x] 增加单次持有写锁的 `ReplaceRecord` 方法
+  - [x] 避免“删除旧记录”和“添加新记录”之间的短暂空窗
+- [x] 避免 `GetRecords` 返回内部 slice
+  - [x] 返回 `DNSRecord` 和 `Values` 的深拷贝
+  - [x] 增加并发读写测试
+- [x] 缩短列表接口持锁时间
+  - [x] 锁内只构造记录快照
+  - [x] 释放锁后再排序和编码 JSON
+- [x] 优化配置加载锁粒度
+  - [x] 锁外读取和解析配置
+  - [x] 构造完成后一次性替换 records map 和上游配置
+- [x] 将二进制 DNS 请求改用 `bytes.NewReader`
+  - [x] 避免 `string(dnsQuery)` 产生额外内存分配
 
 ## P2：性能与可观测性
 
@@ -95,10 +95,10 @@
   - [ ] 超大请求体
   - [ ] 上游超时和请求取消
   - [ ] 超大上游响应
-  - [ ] 非法记录输入
-  - [ ] 空 Question 和多 Question
+  - [x] 非法记录输入
+  - [x] 空 Question 和多 Question
   - [ ] API 认证和权限
-  - [ ] 并发读写和原子替换
+  - [x] 并发读写和原子替换
   - [ ] Fuzz testing
 - [ ] 改进 Docker 镜像
   - [ ] 固定 Alpine 版本或 digest，不使用 `alpine:latest`

@@ -46,13 +46,10 @@ func main() {
 	hijacker.allowedOrigin = *corsOrigin
 
 	// Load config file if hijacking is enabled
-	if *useHijacker {
-		if err := hijacker.LoadConfig(*configPath); err != nil {
-			logger.Printf("Warning: Failed to load config file: %v", err)
-		} else {
-			logger.Printf("DNS hijacking enabled with config: %s", *configPath)
-		}
-	} else {
+	if err := hijacker.initialize(*configPath, *useHijacker); err != nil {
+		logger.Fatalf("Failed to initialize DNS configuration: %v", err)
+	}
+	if !*useHijacker {
 		logger.Printf("DNS hijacking is DISABLED (use -hijack flag to enable)")
 	}
 
@@ -62,6 +59,8 @@ func main() {
 	mux.Handle("/dns-query", hijacker)
 	mux.HandleFunc("/api/records", hijacker.APIHandler)
 	mux.HandleFunc("/health", healthCheckHandler)
+	mux.HandleFunc("/healthz", healthCheckHandler)
+	mux.HandleFunc("/readyz", hijacker.readinessHandler)
 
 	// Redirect root to health check
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

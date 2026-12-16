@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -38,13 +39,15 @@ type ConfigFile struct {
 
 // DNSHijacker is an HTTP handler that hijacks DNS requests
 type DNSHijacker struct {
-	records       map[string][]DNSRecord
-	dnsApi        string
-	apiToken      string
-	allowedOrigin string
-	httpClient    *http.Client
-	mu            sync.RWMutex
-	logger        *log.Logger
+	records        map[string][]DNSRecord
+	dnsApi         string
+	apiToken       string
+	allowedOrigin  string
+	httpClient     *http.Client
+	ready          bool
+	hijackDisabled bool
+	mu             sync.RWMutex
+	logger         *log.Logger
 }
 
 // NewDNSHijacker creates a new DNS hijacker instance
@@ -66,9 +69,6 @@ const (
 
 // LoadConfig loads DNS records from a JSON configuration file
 func (dh *DNSHijacker) LoadConfig(configPath string) error {
-	dh.mu.Lock()
-	defer dh.mu.Unlock()
-
 	// Read config file
 	data, err := os.ReadFile(configPath)
 	if err != nil {
@@ -82,54 +82,36 @@ func (dh *DNSHijacker) LoadConfig(configPath string) error {
 		return fmt.Errorf("failed to parse config file: %v", err)
 	}
 
-	// Set DNS API URL
-	if config.DnsApi != "" {
-		dh.dnsApi = config.DnsApi
-		dh.logger.Printf("DNS API endpoint: %s", dh.dnsApi)
-	} else {
-		// Use default if not specified
-		dh.dnsApi = "https://dns.google/dns-query"
-		dh.logger.Printf("Using default DNS API endpoint: %s", dh.dnsApi)
+	if config.DnsApi == "" {
+		config.DnsApi = defaultDNSAPI
 	}
-
-	// Build lookup map: key is "domain.type" (lowercase)
-	dh.records = make(map[string][]DNSRecord)
-	for _, record := range config.Records {
-		// Normalize domain name (lowercase, ensure trailing dot for FQDN comparison)
-		domain := strings.ToLower(record.Name)
-		if !strings.HasSuffix(domain, ".") {
-			domain += "."
+	endpoint, err := url.Parse(config.DnsApi)
+	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || endpoint.User != nil || endpoint.Fragment != "" {
+		return fmt.Errorf("dnsApi must be an HTTP(S) URL without credentials or fragment")
+	}
+	records := make(map[string][]DNSRecord)
+	for i, record := range config.Records {
+		if err := validateDNSRecord(&record); err != nil {
+			return fmt.Errorf("record %d: %w", i+1, err)
 		}
-
-		// Normalize record type (uppercase)
-		recordType := strings.ToUpper(record.Type)
-
-		// Create lookup key
-		key := fmt.Sprintf("%s:%s", domain, recordType)
-
-		dh.records[key] = append(dh.records[key], record)
-		dh.logger.Printf("Loaded DNS record: %s %s -> %v (TTL: %d)",
-			domain, recordType, record.Values, record.TTL)
+		key := recordKey(record.Name, record.Type)
+		records[key] = append(records[key], record)
 	}
-
+	if err := validateRecordSet(records); err != nil {
+		return err
+	}
+	dh.mu.Lock()
+	dh.records = records
+	dh.dnsApi = config.DnsApi
+	dh.ready = true
+	dh.mu.Unlock()
 	dh.logger.Printf("Loaded %d DNS records from config", len(config.Records))
 	return nil
 }
 
 // AddRecord adds a DNS record to the hijacker
-func (dh *DNSHijacker) AddRecord(record DNSRecord) {
-	dh.mu.Lock()
-	defer dh.mu.Unlock()
-
-	domain := strings.ToLower(record.Name)
-	if !strings.HasSuffix(domain, ".") {
-		domain += "."
-	}
-
-	recordType := strings.ToUpper(record.Type)
-	key := fmt.Sprintf("%s:%s", domain, recordType)
-
-	dh.records[key] = append(dh.records[key], record)
+func (dh *DNSHijacker) AddRecord(record DNSRecord) error {
+	return dh.storeRecord(record, false)
 }
 
 // GetRecords retrieves DNS records for a given domain and type
@@ -149,7 +131,7 @@ func (dh *DNSHijacker) GetRecords(domain string, recordType string) []DNSRecord 
 	// Create lookup key
 	key := fmt.Sprintf("%s:%s", domain, recordType)
 
-	return dh.records[key]
+	return cloneRecords(dh.records[key])
 }
 
 // ParseDNSQuery parses a DNS wire format query
@@ -313,20 +295,16 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Get the question
 	var response *dns.Msg
-	if len(query.Question) == 0 {
+	if len(query.Question) != 1 {
 		response = &dns.Msg{}
-		response.SetReply(query)
+		response.SetRcode(query, dns.RcodeFormatError)
 	} else {
 		question := query.Question[0]
 		dh.logger.Printf("DNS Query: %s %s", question.Name, dns.TypeToString[question.Qtype])
 
 		// Check if we have hijacked records for this query
-		records := dh.GetRecords(question.Name, dns.TypeToString[question.Qtype])
-
-		if len(records) > 0 {
-			dh.logger.Printf("Found hijacked record for %s %s", question.Name, dns.TypeToString[question.Qtype])
-			response = dh.BuildDNSResponse(query, records)
-		} else {
+		response = dh.localResponse(query)
+		if response == nil {
 			// Forward to Google DNS API
 			dh.logger.Printf("Forwarding to Google DNS: %s %s", question.Name, dns.TypeToString[question.Qtype])
 			response, err = dh.forwardToGoogleDNS(dnsQuery, r.Context())
@@ -361,7 +339,9 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forwardToGoogleDNS forwards DNS query to configured DNS API endpoint
 func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.Context) (*dns.Msg, error) {
 	// Use configured DNS API endpoint
+	dh.mu.RLock()
 	dnsApiURL := dh.dnsApi
+	dh.mu.RUnlock()
 	if dnsApiURL == "" {
 		dnsApiURL = "https://dns.google/dns-query" // Fallback to default
 	}
@@ -608,7 +588,11 @@ func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 		Values: req.Values,
 	}
 
-	dh.AddRecord(record)
+	if err := dh.AddRecord(record); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Message: err.Error()})
+		return
+	}
 	dh.logger.Printf("API: Added DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
 
 	w.WriteHeader(http.StatusCreated)
@@ -647,9 +631,6 @@ func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Replace record (delete old, add new)
-	dh.DeleteRecordByNameAndType(req.Name, req.Type)
-
 	record := DNSRecord{
 		Name:   strings.TrimSuffix(req.Name, "."),
 		Type:   req.Type,
@@ -657,7 +638,11 @@ func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
 		Values: req.Values,
 	}
 
-	dh.AddRecord(record)
+	if err := dh.ReplaceRecord(record); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(APIResponse{Success: false, Message: err.Error()})
+		return
+	}
 	dh.logger.Printf("API: Replaced DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
 
 	w.WriteHeader(http.StatusOK)
@@ -745,6 +730,11 @@ func validateAPIRequest(req *APIRequest) error {
 	if req.TTL == 0 {
 		req.TTL = 300 // Default TTL
 	}
+	record := DNSRecord{Name: req.Name, Type: req.Type, TTL: req.TTL, Values: append([]string(nil), req.Values...)}
+	if err := validateDNSRecord(&record); err != nil {
+		return err
+	}
+	req.Name, req.Type, req.Values = record.Name, record.Type, record.Values
 	return nil
 }
 
