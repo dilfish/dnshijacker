@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/miekg/dns"
@@ -34,19 +38,31 @@ type ConfigFile struct {
 
 // DNSHijacker is an HTTP handler that hijacks DNS requests
 type DNSHijacker struct {
-	records map[string][]DNSRecord
-	dnsApi  string
-	mu      sync.RWMutex
-	logger  *log.Logger
+	records       map[string][]DNSRecord
+	dnsApi        string
+	apiToken      string
+	allowedOrigin string
+	httpClient    *http.Client
+	mu            sync.RWMutex
+	logger        *log.Logger
 }
 
 // NewDNSHijacker creates a new DNS hijacker instance
 func NewDNSHijacker(logger *log.Logger) *DNSHijacker {
 	return &DNSHijacker{
-		records: make(map[string][]DNSRecord),
-		logger:  logger,
+		records:       make(map[string][]DNSRecord),
+		logger:        logger,
+		allowedOrigin: "*",
+		httpClient:    &http.Client{Timeout: 5 * time.Second},
 	}
 }
+
+const (
+	maxDNSMessageSize       = 65535
+	maxAPIRequestSize       = 1 << 20
+	maxUpstreamResponseSize = 65535
+	maxUpstreamErrorSize    = 4096
+)
 
 // LoadConfig loads DNS records from a JSON configuration file
 func (dh *DNSHijacker) LoadConfig(configPath string) error {
@@ -248,7 +264,11 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 
 	// Set CORS headers
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	origin := dh.allowedOrigin
+	if origin == "" {
+		origin = "*"
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 
@@ -266,6 +286,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxDNSMessageSize)
 		dnsQuery, err = io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("Failed to read body: %v", err), http.StatusBadRequest)
@@ -308,7 +329,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			// Forward to Google DNS API
 			dh.logger.Printf("Forwarding to Google DNS: %s %s", question.Name, dns.TypeToString[question.Qtype])
-			response, err = dh.forwardToGoogleDNS(dnsQuery)
+			response, err = dh.forwardToGoogleDNS(dnsQuery, r.Context())
 			if err != nil {
 				dh.logger.Printf("Error forwarding to Google DNS: %v", err)
 				http.Error(w, fmt.Sprintf("Failed to query DNS: %v", err), http.StatusInternalServerError)
@@ -338,14 +359,18 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // forwardToGoogleDNS forwards DNS query to configured DNS API endpoint
-func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte) (*dns.Msg, error) {
+func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.Context) (*dns.Msg, error) {
 	// Use configured DNS API endpoint
 	dnsApiURL := dh.dnsApi
 	if dnsApiURL == "" {
 		dnsApiURL = "https://dns.google/dns-query" // Fallback to default
 	}
 
-	req, err := http.NewRequest("POST", dnsApiURL, strings.NewReader(string(dnsQuery)))
+	ctx := context.Background()
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, dnsApiURL, bytes.NewReader(dnsQuery))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %v", err)
 	}
@@ -353,7 +378,10 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte) (*dns.Msg, error) {
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("User-Agent", "DNSHijacker/1.0")
 
-	client := &http.Client{}
+	client := dh.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query DNS API: %v", err)
@@ -361,11 +389,11 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte) (*dns.Msg, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("DNS API returned status %d: %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorSize))
+		return nil, fmt.Errorf("DNS API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	responseData, err := io.ReadAll(resp.Body)
+	responseData, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseSize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %v", err)
 	}
@@ -405,7 +433,11 @@ type APIRecord struct {
 func (dh *DNSHijacker) APIHandler(w http.ResponseWriter, r *http.Request) {
 	// Set JSON response headers
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	origin := dh.allowedOrigin
+	if origin == "" {
+		origin = "*"
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 
@@ -413,6 +445,21 @@ func (dh *DNSHijacker) APIHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusOK)
 		return
+	}
+	if dh.apiToken != "" {
+		provided := r.Header.Get("Authorization")
+		expected := "Bearer " + dh.apiToken
+		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="dns records"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(APIResponse{Success: false, Message: "authentication required"})
+			return
+		}
+	}
+
+	if r.Method == http.MethodPost || r.Method == http.MethodPut {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestSize)
+		defer r.Body.Close()
 	}
 
 	switch r.Method {
@@ -709,6 +756,9 @@ func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
 	queryParam := r.URL.Query().Get("dns")
 	if queryParam == "" {
 		return nil, fmt.Errorf("missing 'dns' query parameter")
+	}
+	if len(queryParam) > 100000 {
+		return nil, fmt.Errorf("'dns' query parameter is too large")
 	}
 
 	// Decode from base64url

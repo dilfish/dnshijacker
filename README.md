@@ -26,6 +26,7 @@ go build -o dnshijacker
 ./dnshijacker                                   # hijacking on, reads dns_config.json
 ./dnshijacker -config /path/to/config.json -port :9999
 ./dnshijacker -hijack=false                     # pure proxy; /api/records stays available
+./dnshijacker -api-token "$DNSHIJACKER_API_TOKEN" -cors-origin https://admin.example.com
 ```
 
 The server will start on `http://localhost:8080` by default.
@@ -35,6 +36,8 @@ The server will start on `http://localhost:8080` by default.
 | `-config` | `dns_config.json` | Path to the DNS record configuration file |
 | `-port` | `:8080` | Listen address |
 | `-hijack` | `true` | Load records from the config file; set `false` to run as a pure proxy |
+| `-api-token` | empty | Require `Authorization: Bearer <token>` for `/api/records`; set this in exposed deployments |
+| `-cors-origin` | `*` | Allowed CORS origin for DNS and records endpoints; restrict this in exposed deployments |
 
 ## API Endpoints
 
