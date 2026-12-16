@@ -4,7 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -28,6 +28,10 @@ func healthCheckHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	// Parse command line flags
 	configPath := flag.String("config", defaultConfig, "Path to DNS configuration file")
 	port := flag.String("port", defaultPort, "Port to listen on")
@@ -35,37 +39,59 @@ func main() {
 	useHijacker := flag.Bool("hijack", true, "Enable DNS hijacking (load records from config file)")
 	apiToken := flag.String("api-token", defaultAPIToken, "Bearer token required for /api/records; empty disables API authentication")
 	corsOrigin := flag.String("cors-origin", defaultCORSOrigin, "Allowed CORS origin")
+	logLevel := flag.String("log-level", "info", "Log level: debug, info, warn or error")
+	logFormat := flag.String("log-format", "text", "Log format: text or json")
+	queryLog := flag.Bool("query-log", false, "Enable DNS query logs at info level")
+	queryEvery := flag.Uint64("query-log-every", 1, "Log every Nth query when query logging is enabled; must be positive")
+	queryNames := flag.Bool("log-query-names", false, "Include domain names in query logs")
 	flag.Parse()
 
 	// Create logger
-	logger := log.New(os.Stdout, "[DNSHijacker] ", log.LstdFlags|log.Lshortfile)
+	logger, err := configuredLogger(os.Stdout, *logLevel, *logFormat)
+	if err != nil {
+		slog.New(slog.NewTextHandler(os.Stderr, nil)).Error("Invalid logging configuration", "error", err)
+		return 1
+	}
+	if *queryEvery == 0 {
+		logger.Error("query-log-every must be positive")
+		return 1
+	}
+	logger.Debug("Logging configured", "query_log", *queryLog, "query_log_every", *queryEvery, "query_names", *queryNames)
 
 	// Always create hijacker instance
-	hijacker := NewDNSHijacker(logger)
+	hijacker := newDNSHijacker(logger)
 	hijacker.dnsApi = defaultDNSAPI
 	hijacker.apiToken = *apiToken
 	hijacker.allowedOrigin = *corsOrigin
+	hijacker.queryLog = *queryLog
+	hijacker.queryLogEvery = *queryEvery
+	hijacker.logQueryNames = *queryNames
 	if err := validateAdminAddress(*adminAddr, *apiToken); err != nil {
-		logger.Fatalf("Invalid management listener: %v", err)
+		logger.Error("Invalid management listener", "error", err)
+		return 1
 	}
 
 	// Load config file if hijacking is enabled
 	if err := hijacker.initialize(*configPath, *useHijacker); err != nil {
-		logger.Fatalf("Failed to initialize DNS configuration: %v", err)
+		logger.Error("Failed to initialize DNS configuration", "error", err)
+		return 1
 	}
 	if !*useHijacker {
-		logger.Printf("DNS hijacking is DISABLED (use -hijack flag to enable)")
+		logger.Info("DNS hijacking is disabled")
 	}
 
 	servers := []*http.Server{newHTTPServer(*port, dnsMux(hijacker))}
-	logger.Printf("DNS listener: %s", *port)
+	logger.Info("DNS listener configured", "address", *port)
 	if *adminAddr != "" {
 		servers = append(servers, newHTTPServer(*adminAddr, adminMux(hijacker)))
-		logger.Printf("Management listener: %s", *adminAddr)
+		logger.Info("Management listener configured", "address", *adminAddr)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := serveServers(ctx, servers); err != nil {
-		logger.Fatalf("Server failed: %v", err)
+		logger.Error("Server failed", "error", err)
+		return 1
 	}
+	logger.Info("Servers stopped")
+	return 0
 }

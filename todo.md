@@ -68,22 +68,14 @@
 
 ## P2：性能与可观测性
 
-- [ ] 增加内存缓存层
-  - [ ] 支持 TTL 过期
-  - [ ] 限制最大条目数
-  - [ ] 记录变更时清理相关缓存
-  - [ ] 谨慎处理 NXDOMAIN 和其他失败响应缓存
 - [x] 使 HTTP `Cache-Control` 与 DNS TTL 一致
   - [x] 根据响应中适用的最小 TTL 生成缓存时间，忽略 OPT，上游 Age 折减 TTL
   - [x] 负响应、错误、截断、空答案和零 TTL 使用 `no-store`
-- [ ] 增加 metrics
-  - [ ] 总请求数、本地命中数、上游转发数
-  - [ ] 上游失败数和请求延迟
-  - [ ] DNS 类型分布和 API 修改次数
-- [ ] 改进日志
-  - [ ] 支持日志级别
-  - [ ] 支持结构化 JSON 日志
-  - [ ] 提供查询日志开关、采样或域名脱敏
+- [x] 改进日志
+  - [x] 支持 debug/info/warn/error 日志级别
+  - [x] 支持 text/json 格式，使用标准库 slog
+  - [x] 查询日志默认关闭，可按每 N 次采样；域名默认不记录，可显式开启
+  - [x] API 变更日志不输出域名和记录内容
 
 ## 工程化与部署
 
@@ -100,14 +92,9 @@
   - [x] API 认证和权限
   - [x] 并发读写和原子替换
   - [x] Fuzz testing（DNS wire 解析和 DoH GET 解码；CI 限时运行）
-- [ ] 改进 Docker 镜像
-  - [ ] 固定 Alpine 版本或 digest，不使用 `alpine:latest`
-  - [ ] 使用非 root 用户运行
-  - [ ] 增加容器 `HEALTHCHECK`
-  - [ ] 考虑只读根文件系统和删除不必要 capability
-- [ ] 修正文档中的 DoH 使用示例
-  - [ ] 不再展示普通 `dig` 直接访问 HTTP DoH 的不可运行用法
-  - [ ] 优先提供可运行的 curl、Python 或 Go 示例
+- [x] 修正文档中的 DoH 使用示例
+  - [x] 不再展示普通 `dig` 直接访问 HTTP DoH 的不可运行用法
+  - [x] 提供可运行的 curl/Python 示例，并补充依赖、超时和错误处理
 - [x] 调整 README 的 “Production Ready” 表述为受控环境适用，并说明管理端口及访问控制要求
 
 ## 推荐实施顺序
@@ -119,5 +106,11 @@
 5. 统一 DNS 记录校验
 6. CNAME、空 Question、多 Question 等 DNS 语义修复
 7. 原子替换、深拷贝和锁粒度优化
-8. CI、race/fuzz 测试和 Docker 加固
-9. Metrics、缓存和结构化日志
+8. CI、race/fuzz 测试
+9. 文档示例和结构化日志
+
+## 按用户要求不实施
+
+- Docker 加固：固定基础镜像版本、非 root 用户、HEALTHCHECK、只读文件系统和 capability 配置。
+- Metrics：请求数、命中数、上游失败与延迟、DNS 类型分布和 API 修改次数。
+- 内存缓存：TTL 过期、容量限制、记录变更失效、负响应缓存策略。已完成的 HTTP Cache-Control 行为保留。

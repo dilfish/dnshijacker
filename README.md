@@ -40,6 +40,24 @@ DNS and health endpoints listen on `:8080` by default. The records API uses a se
 | `-hijack` | `true` | Load records from the config file; set `false` to run as a pure proxy |
 | `-api-token` | empty | Require `Authorization: Bearer <token>` for `/api/records`; mandatory for non-loopback management bindings |
 | `-cors-origin` | `*` | Allowed CORS origin for DNS and records endpoints; restrict this in exposed deployments |
+| `-log-level` | `info` | Minimum application log level: `debug`, `info`, `warn` or `error` |
+| `-log-format` | `text` | Structured application log format: `text` or `json` |
+| `-query-log` | `false` | Enable DNS query events at info level |
+| `-query-log-every` | `1` | Positive integer; sample one in every N valid single-Question queries when query logging is enabled |
+| `-log-query-names` | `false` | Include `qname` in query events only when explicitly enabled |
+
+## Logging
+
+All application logs use Go's standard-library `log/slog` with levels and structured fields in both text and JSON formats. Startup failures emit an error-level event and exit with a nonzero status.
+
+```bash
+./dnshijacker -log-level info -log-format json -query-log -query-log-every 100
+./dnshijacker -log-level debug -log-format text -query-log -log-query-names
+```
+
+Query logging is disabled by default. When enabled, `-query-log-every N` samples one in every N valid queries containing exactly one Question; N must be a positive integer and defaults to 1. Query events are emitted at info level and are also filtered by `-log-level`, so `warn` and `error` suppress them. Each query event includes `qtype`, `source` (`local` or `upstream`), `rcode` and `duration_ms`. Only `-log-query-names` adds `qname`; domain names are omitted from query events by default.
+
+API operation events contain only `operation`, `type` and `value_count` as operation details, in addition to standard log metadata. They omit record `name` and `values`. These field rules do not guarantee redaction of arbitrary error text.
 
 ## API Endpoints
 
@@ -49,10 +67,13 @@ DNS and health endpoints listen on `:8080` by default. The records API uses a se
 
 #### POST Request (Recommended)
 
-Send a DNS message (wire format) in the request body:
+These examples query the locally configured `example.com` A record with hijacking enabled. Ensure that record exists before running them, so the query is answered locally. Ordinary `dig @127.0.0.1 -p 8080` sends DNS over UDP/TCP and cannot query this HTTP listener.
+
+Create a DNS message with Python's standard library, then POST the wire bytes:
 
 ```bash
-curl -X POST --data-binary @query.bin -H "Content-Type: application/dns-message" http://localhost:8080/dns-query --output response.bin
+python3 -c 'import base64, pathlib; pathlib.Path("query.bin").write_bytes(base64.urlsafe_b64decode("AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE="))'
+curl --fail --show-error --max-time 5 --data-binary @query.bin -H "Content-Type: application/dns-message" http://127.0.0.1:8080/dns-query --output response.bin
 ```
 
 #### GET Request
@@ -61,7 +82,13 @@ Send a base64url-encoded DNS query as a query parameter:
 
 ```bash
 # Example: Query for example.com
-curl "http://localhost:8080/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
+curl --fail --show-error --max-time 5 -H "Accept: application/dns-message" "http://127.0.0.1:8080/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE" --output response.bin
+```
+
+The DoH response is binary DNS wire data. Print it as hex using only the Python standard library:
+
+```bash
+python3 -c 'import pathlib; print(pathlib.Path("response.bin").read_bytes().hex())'
 ```
 
 ### Health Check Endpoint
@@ -93,17 +120,13 @@ These examples use the default local listener without a token. When `-api-token`
 
 Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json` when hijacking is enabled.
 
-## Using with dig
+## Using with Python
 
-You can use dig with a DNS over HTTP proxy by creating a wrapper script:
+Install the HTTP client and DNS parser dependencies:
 
 ```bash
-#!/bin/bash
-# Convert dig query to DNS-over-HTTP format using dnsperf tools
-dig @doh.example.com +https example.com
+python3 -m pip install requests dnspython
 ```
-
-## Using with Python
 
 ```python
 import requests
@@ -111,15 +134,16 @@ import dns.message
 import dns.rdatatype
 
 # Create a DNS query
-qname = dns.name.from_text('example.com.')
-q = dns.message.make_query(qname, dns.rdatatype.A)
+q = dns.message.make_query('example.com.', dns.rdatatype.A)
 
 # Send to DoH proxy
 response = requests.post(
     'http://localhost:8080/dns-query',
     data=q.to_wire(),
-    headers={'Content-Type': 'application/dns-message'}
+    headers={'Content-Type': 'application/dns-message'},
+    timeout=5
 )
+response.raise_for_status()
 
 # Parse the response
 answer = dns.message.from_wire(response.content)
@@ -130,13 +154,12 @@ print(answer)
 
 ```javascript
 const http = require('http');
-const dns = require('dns');
 
-// Create a DNS query buffer
-const queryBuffer = Buffer.from([...]);
+// Pre-encoded wire query for the locally configured example.com A record.
+const queryBuffer = Buffer.from('000001000001000000000000076578616d706c6503636f6d0000010001', 'hex');
 
 const options = {
-  hostname: 'localhost',
+  hostname: '127.0.0.1',
   port: 8080,
   path: '/dns-query',
   method: 'POST',
@@ -147,17 +170,26 @@ const options = {
 };
 
 const req = http.request(options, (res) => {
-  let data = '';
+  const chunks = [];
   res.on('data', (chunk) => {
-    data += chunk;
+    chunks.push(chunk);
   });
   res.on('end', () => {
-    console.log('Response:', data);
+    if (res.statusCode !== 200) {
+      console.error('HTTP status:', res.statusCode);
+      process.exitCode = 1;
+      return;
+    }
+    console.log('Response (hex):', Buffer.concat(chunks).toString('hex'));
   });
 });
 
-req.write(queryBuffer);
-req.end();
+req.setTimeout(5000, () => req.destroy(new Error('Request timed out')));
+req.on('error', (error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
+req.end(queryBuffer);
 ```
 
 ## Architecture
@@ -190,7 +222,7 @@ req.end();
 
 ## Configuration
 
-Startup flags include `-config`, `-port`, `-admin-address`, `-hijack`, `-api-token` and `-cors-origin` (see [Run](#run)). The config file is a JSON object:
+Startup flags, including logging controls, are listed under [Run](#run). The config file is a JSON object:
 
 ```json
 {
@@ -326,7 +358,6 @@ server {
 - [ ] Support for multiple DNS backends
 - [ ] Built-in caching layer
 - [ ] Rate limiting
-- [ ] Query logging and analytics
 - [ ] Custom certificate support
 - [ ] Persist API changes back to the config file (or a datastore)
 - [ ] Metrics export (Prometheus format)

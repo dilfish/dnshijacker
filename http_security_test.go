@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -192,7 +193,7 @@ func TestHTTPSecurityUpstreamErrorDoesNotLeak(t *testing.T) {
 	dh := securityHijacker()
 	dh.dnsApi = server.URL
 	var logs bytes.Buffer
-	dh.logger = log.New(&logs, "", 0)
+	dh.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	wire := securityQuery(t)
 	_, err := dh.forwardToGoogleDNS(wire)
 	if err == nil || strings.Contains(err.Error(), privateBody) || !strings.Contains(err.Error(), "502") {

@@ -345,15 +345,21 @@ curl -X DELETE "http://localhost:8081/api/records?name=dev.example.com&type=A"
 
 ## Python 示例
 
+安装依赖（`requests` 用于 HTTP，`dnspython` 用于 [DNS 查询示例](HIJACK_GUIDE.md#使用-python-测试) 的二进制解析）：
+
+```bash
+python3 -m pip install requests dnspython
+```
+
 ```python
 #!/usr/bin/env python3
 import requests
-import json
 
 API_URL = "http://localhost:8081/api/records"
 
 # 1. 列出所有记录
-response = requests.get(API_URL)
+response = requests.get(API_URL, timeout=5)
+response.raise_for_status()
 print("All records:", response.json())
 
 # 2. 添加新记录
@@ -363,11 +369,13 @@ new_record = {
     "ttl": 300,
     "values": ["192.168.1.100"]
 }
-response = requests.post(API_URL, json=new_record)
+response = requests.post(API_URL, json=new_record, timeout=5)
+response.raise_for_status()
 print("Added record:", response.json())
 
 # 3. 查询特定记录
-response = requests.get(API_URL, params={"name": "api.example.com", "type": "A"})
+response = requests.get(API_URL, params={"name": "api.example.com", "type": "A"}, timeout=5)
+response.raise_for_status()
 print("Query result:", response.json())
 
 # 4. 更新记录
@@ -377,11 +385,13 @@ update_record = {
     "ttl": 600,
     "values": ["192.168.1.101", "192.168.1.102"]
 }
-response = requests.put(API_URL, json=update_record)
+response = requests.put(API_URL, json=update_record, timeout=5)
+response.raise_for_status()
 print("Updated record:", response.json())
 
 # 5. 删除记录
-response = requests.delete(API_URL, params={"name": "api.example.com", "type": "A"})
+response = requests.delete(API_URL, params={"name": "api.example.com", "type": "A"}, timeout=5)
+response.raise_for_status()
 print("Deleted record:", response.json())
 ```
 
@@ -480,13 +490,15 @@ Access-Control-Allow-Headers: Content-Type, Authorization
 
 ## 日志输出
 
-服务器会记录所有 API 操作：
+所有应用日志使用标准库 `log/slog`，text 和 JSON 格式均按级别输出结构化事件。`-log-level debug|info|warn|error` 默认 `info`；`-log-format text|json` 默认 `text`。启动失败输出 error 级别日志后以非零状态退出。
 
+API 操作日志除标准日志元数据外，只包含 `operation`、`type` 和 `value_count` 操作字段，不包含记录 `name` 或 `values`。这些字段约束不保证任意错误文本都被脱敏。日志仍受 `-log-level` 过滤。
+
+```bash
+./dnshijacker -log-level info -log-format json
 ```
-[DNSHijacker] 2025/12/29 15:35:30 API: Added DNS record: api.example.com A -> [192.168.1.100]
-[DNSHijacker] 2025/12/29 15:35:35 API: Replaced DNS record: api.example.com A -> [192.168.1.101 192.168.1.102]
-[DNSHijacker] 2025/12/29 15:35:40 API: Deleted DNS record: api.example.com A
-```
+
+DNS 查询日志由 `-query-log` 控制，默认 `false`。`-query-log-every` 默认 `1`，必须为正整数；开启查询日志后，每 N 个有效单 Question 查询采样 1 个。事件为 info 级别，仍受 `-log-level` 过滤，包含 `qtype`、`source`（`local` 或 `upstream`）、`rcode`、`duration_ms`。`-log-query-names` 默认 `false`，仅开启该项时查询事件才包含 `qname`；默认不记录查询域名。
 
 ## 限制
 
@@ -521,7 +533,7 @@ DoH 成功答案的 `Cache-Control: max-age` 使用 Answer、Authority、Additio
 1. 管理 API 默认只监听 loopback；可配置 `-api-token` 启用 Bearer 鉴权，非 loopback 绑定必须配置 token；无需 API 时用 `-admin-address ""` 关闭
 2. 远程访问使用 TLS 反向代理加密传输，并限制来源；通过 `-cors-origin` 限制浏览器跨域来源
 3. 变更不持久化，重要记录请写进 `dns_config.json` 而不是只通过 API 添加
-4. 记录所有 API 操作用于审计
+4. 按需保留 API 操作日志并控制日志访问权限；操作事件不包含记录名称和值，不能据此还原完整变更内容
 
 ## 故障排除
 

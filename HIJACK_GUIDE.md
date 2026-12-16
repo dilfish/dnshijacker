@@ -148,23 +148,36 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 
 ### 使用 curl 测试
 
-创建一个 DNS 查询来测试。首先需要生成 DNS 查询二进制数据。
+以下只查询本地已配置的 `example.com` A 记录；请先启用劫持并确认配置包含该记录，避免转发到上游。普通 `dig @127.0.0.1 -p 8080` 使用 UDP/TCP DNS，不能访问 HTTP DoH listener。
 
-#### 方法 1：使用 dig 生成查询
+#### 方法 1：GET 预编码查询
 
 ```bash
-# 生成 example.com 的 A 记录查询
-dig example.com +noall +question @127.0.0.1 -p 8080 | head -2
+curl --fail --show-error --max-time 5 -H "Accept: application/dns-message" "http://127.0.0.1:8080/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE" --output response.bin
 ```
 
-#### 方法 2：使用预编码的查询
+#### 方法 2：POST 二进制查询
+
+使用 Python 标准库生成 `query.bin`，无需额外依赖：
 
 ```bash
-# 查询 example.com A 记录（已编码的 DNS 查询）
-curl "http://localhost:8080/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
+python3 -c 'import base64, pathlib; pathlib.Path("query.bin").write_bytes(base64.urlsafe_b64decode("AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE="))'
+curl --fail --show-error --max-time 5 --data-binary @query.bin -H "Content-Type: application/dns-message" http://127.0.0.1:8080/dns-query --output response.bin
+```
+
+响应为 DNS 二进制数据；用标准库输出 hex：
+
+```bash
+python3 -c 'import pathlib; print(pathlib.Path("response.bin").read_bytes().hex())'
 ```
 
 ### 使用 Python 测试
+
+安装 HTTP 请求和 DNS 解析依赖：
+
+```bash
+python3 -m pip install requests dnspython
+```
 
 ```python
 #!/usr/bin/env python3
@@ -181,8 +194,10 @@ query = dns.message.make_query(qname, dns.rdatatype.A)
 response = requests.post(
     'http://localhost:8080/dns-query',
     data=query.to_wire(),
-    headers={'Content-Type': 'application/dns-message'}
+    headers={'Content-Type': 'application/dns-message'},
+    timeout=5
 )
+response.raise_for_status()
 
 # 解析响应
 answer = dns.message.from_wire(response.content)
@@ -190,23 +205,9 @@ print("Response from hijacked DNS:")
 for rrset in answer.answer:
     print(f"  {rrset}")
 
-# 比较：查询未配置的域名（会转发到 Google DNS）
-qname2 = dns.name.from_text('google.com.')
-query2 = dns.message.make_query(qname2, dns.rdatatype.A)
-
-response2 = requests.post(
-    'http://localhost:8080/dns-query',
-    data=query2.to_wire(),
-    headers={'Content-Type': 'application/dns-message'}
-)
-
-answer2 = dns.message.from_wire(response2.content)
-print("\nResponse from Google DNS (forwarded):")
-for rrset in answer2.answer:
-    print(f"  {rrset}")
 ```
 
-### 使用 dnstester.sh 脚本
+### 使用 example_client.sh 脚本
 
 项目包含一个示例脚本 `example_client.sh`，可以用来测试服务：
 
@@ -217,31 +218,24 @@ chmod +x example_client.sh
 
 ## 日志输出
 
-启用劫持时，服务器会输出详细日志。日志开启了 `log.Lshortfile`，每行带文件名和行号（具体行号随版本变化）：
+所有应用日志使用 Go 标准库 `log/slog`，在 text 和 JSON 两种格式下均包含级别和结构化字段。启动失败输出 error 级别事件后以非零状态退出。
 
-```
-[DNSHijacker] 2025/12/29 15:25:30 hijack.go:69: DNS API endpoint: https://dns.google/dns-query
-[DNSHijacker] 2025/12/29 15:25:30 hijack.go:92: Loaded DNS record: example.com. A -> [192.168.1.1] (TTL: 300)
-[DNSHijacker] 2025/12/29 15:25:30 hijack.go:96: Loaded 7 DNS records from config
-[DNSHijacker] 2025/12/29 15:25:30 main.go:43: DNS hijacking enabled with config: dns_config.json
-[DNSHijacker] 2025/12/29 15:25:30 main.go:63: Starting DNS over HTTP server on :8080
-```
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `-log-level` | `info` | 最低输出级别：`debug`、`info`、`warn`、`error` |
+| `-log-format` | `text` | 输出格式：`text` 或 `json` |
+| `-query-log` | `false` | 开启 info 级别查询事件 |
+| `-query-log-every` | `1` | 必须是正整数；开启查询日志时，每 N 个有效单 Question 查询采样 1 个 |
+| `-log-query-names` | `false` | 开启后查询事件才包含 `qname` |
 
-关闭劫持时会看到 `main.go:46: DNS hijacking is DISABLED (use -hijack flag to enable)`。
-
-查询时的日志：
-
-```
-[DNSHijacker] 2025/12/29 15:25:35 hijack.go:287: DNS Query: example.com. A
-[DNSHijacker] 2025/12/29 15:25:35 hijack.go:293: Found hijacked record for example.com. A
+```bash
+./dnshijacker -log-level info -log-format json -query-log -query-log-every 100
+./dnshijacker -log-level debug -log-format text -query-log -log-query-names
 ```
 
-或者（未找到时转发）：
+查询事件包含 `qtype`、`source`（`local` 或 `upstream`）、`rcode` 和 `duration_ms`。默认关闭查询日志；开启后也默认不记录域名，只有显式设置 `-log-query-names` 才添加 `qname`。查询事件还受最低日志级别过滤，设置 `-log-level warn` 或 `error` 不会输出 info 查询事件。
 
-```
-[DNSHijacker] 2025/12/29 15:25:35 hijack.go:287: DNS Query: google.com. A
-[DNSHijacker] 2025/12/29 15:25:35 hijack.go:297: Forwarding to Google DNS: google.com. A
-```
+API 操作事件除标准日志元数据外，只包含 `operation`、`type`、`value_count` 操作字段，不包含记录的 `name` 和 `values`。这些字段约束不保证任意错误文本都被脱敏。
 
 ## 高级用法
 
@@ -312,25 +306,21 @@ chmod +x example_client.sh
 
 ### 1. 配置文件找不到
 
-```
-[DNSHijacker] Warning: Failed to load config file: open dns_config.json: no such file or directory
-```
+启用劫持时，配置读取失败会输出 error 级别结构化日志并以非零状态退出。
 
 **解决方案**：确保配置文件存在，或使用 `-config` 标志指定正确的路径。
 
 ### 2. 配置文件格式错误
 
-```
-[DNSHijacker] Warning: Failed to parse config file: invalid character
-```
+启用劫持时，无效 JSON 会导致启动失败；查看 error 级别结构化日志中的错误信息。
 
-**解决方案**：检查 JSON 格式是否正确。使用在线 JSON 验证器。
+**解决方案**：检查 JSON 格式是否正确，可在本地运行 `python3 -m json.tool dns_config.json`。
 
 ### 3. DNS 查询返回 NXDOMAIN
 
 命中劫持的记录不会返回 NXDOMAIN——只有转发到上游后，上游判定域名不存在时才会出现。排查顺序：
 
-- 看日志里有没有 `Found hijacked record for ...`：没有就说明未命中，查询被转发了
+- 开启 `-query-log -query-log-every 1 -log-level info`，查看查询事件的 `source`：`local` 表示本地回答，`upstream` 表示转发；未输出事件时先检查日志开关和过滤级别
 - 核对名称是否**完全一致**（子域名要单独配置，不支持通配符）
 - 核对记录类型与 CNAME 目标：A/AAAA 查询可以沿本地 CNAME 解析；外部目标仅返回别名链，需要客户端解析器继续解析
 - 大小写不敏感，但多余的结尾点/空格会被规范化，无需手动处理
@@ -338,7 +328,7 @@ chmod +x example_client.sh
 ### 4. 没有劫持但应该有
 
 - `-hijack` 默认就是 `true`，确认没有被显式传成 `-hijack=false`
-- 检查启动日志里的 `Loaded N DNS records from config`；`N` 为 0 说明配置没被加载
+- 检查配置加载日志，并通过管理 API 确认预期记录已加载
 - 确认配置文件路径正确（`-config`，默认 `dns_config.json`，相对于工作目录）
 
 ## 性能考虑
@@ -353,7 +343,7 @@ chmod +x example_client.sh
 
 1. **配置文件权限**：确保配置文件只能被授权用户读取
 2. **输入验证**：IP 地址和域名在构造响应前会经过校验，非法值被跳过并记日志
-3. **日志信息**：包含所有查询和转发的详细日志
+3. **日志信息**：查询日志默认关闭，开启后可采样；默认不记录查询域名，`-log-query-names` 会显式开启该字段，日志访问权限需按实际内容控制
 4. **CORS 头**：默认允许所有来源，可用 `-cors-origin` 限制；CORS 不能代替鉴权
 5. **API 鉴权**：管理 API 默认仅监听 `127.0.0.1:8081`，可用 `-api-token` 启用 Bearer 鉴权，请求需携带 `Authorization: Bearer <token>`。非 loopback 绑定必须配置 token，否则拒绝启动；远程访问应经过 TLS 反向代理。无需管理 API 时使用 `-admin-address ""` 关闭
 6. **变更持久化**：API 变更只存在内存里，重启丢失，重要记录应写入配置文件

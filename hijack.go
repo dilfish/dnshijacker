@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -48,16 +50,30 @@ type DNSHijacker struct {
 	ready          bool
 	hijackDisabled bool
 	mu             sync.RWMutex
-	logger         *log.Logger
+	logger         *slog.Logger
+	queryLog       bool
+	queryLogEvery  uint64
+	logQueryNames  bool
+	queryCounter   atomic.Uint64
 }
 
 // NewDNSHijacker creates a new DNS hijacker instance
 func NewDNSHijacker(logger *log.Logger) *DNSHijacker {
+	out := io.Discard
+	if logger != nil {
+		out = logger.Writer()
+	}
+	structured, _ := configuredLogger(out, "info", "text")
+	return newDNSHijacker(structured)
+}
+
+func newDNSHijacker(logger *slog.Logger) *DNSHijacker {
 	return &DNSHijacker{
 		records:       make(map[string][]DNSRecord),
 		logger:        logger,
 		allowedOrigin: "*",
 		httpClient:    &http.Client{Timeout: 5 * time.Second},
+		queryLogEvery: 1,
 	}
 }
 
@@ -105,7 +121,7 @@ func (dh *DNSHijacker) LoadConfig(configPath string) error {
 	dh.dnsApi = config.DnsApi
 	dh.ready = true
 	dh.mu.Unlock()
-	dh.logger.Printf("Loaded %d DNS records from config", len(config.Records))
+	dh.logger.Info("DNS configuration loaded", "record_count", len(config.Records))
 	return nil
 }
 
@@ -178,7 +194,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 			case dns.TypeA:
 				ip, err := parseIP(value)
 				if err != nil {
-					dh.logger.Printf("Skipping invalid A record value %q: %v", value, err)
+					dh.logger.Warn("Skipping invalid record value", "type", "A")
 					continue
 				}
 				rr = &dns.A{
@@ -188,7 +204,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 			case dns.TypeAAAA:
 				ip, err := parseIPv6(value)
 				if err != nil {
-					dh.logger.Printf("Skipping invalid AAAA record value %q: %v", value, err)
+					dh.logger.Warn("Skipping invalid record value", "type", "AAAA")
 					continue
 				}
 				rr = &dns.AAAA{
@@ -198,7 +214,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 			case dns.TypeCNAME:
 				target, err := normalizeDomainValue(value)
 				if err != nil {
-					dh.logger.Printf("Skipping invalid CNAME record value %q: %v", value, err)
+					dh.logger.Warn("Skipping invalid record value", "type", "CNAME")
 					continue
 				}
 				rr = &dns.CNAME{
@@ -208,7 +224,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 			case dns.TypeTXT:
 				chunks, err := splitTXTValue(value)
 				if err != nil {
-					dh.logger.Printf("Skipping invalid TXT record value (length %d): %v", len(value), err)
+					dh.logger.Warn("Skipping invalid record value", "type", "TXT", "value_length", len(value))
 					continue
 				}
 				rr = &dns.TXT{
@@ -218,7 +234,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 			case dns.TypeMX:
 				preference, host, err := parseMXValue(value)
 				if err != nil {
-					dh.logger.Printf("Skipping invalid MX record value %q: %v", value, err)
+					dh.logger.Warn("Skipping invalid record value", "type", "MX")
 					continue
 				}
 				rr = &dns.MX{
@@ -289,7 +305,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Parse DNS query
 	query, err := dh.ParseDNSQuery(dnsQuery)
 	if err != nil {
-		dh.logger.Printf("Failed to parse DNS query: %v", err)
+		dh.logger.Warn("Failed to parse DNS query", "error", err)
 		http.Error(w, fmt.Sprintf("Failed to parse query: %v", err), http.StatusBadRequest)
 		return
 	}
@@ -301,26 +317,33 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		response.SetRcode(query, dns.RcodeFormatError)
 	} else {
 		question := query.Question[0]
-		dh.logger.Printf("DNS Query: %s %s", question.Name, dns.TypeToString[question.Qtype])
+		started := time.Now()
+		sampled := dh.shouldLogQuery()
+		source := "local"
 
 		// Check if we have hijacked records for this query
 		response = dh.localResponse(query)
 		if response == nil {
-			// Forward to Google DNS API
-			dh.logger.Printf("Forwarding to Google DNS: %s %s", question.Name, dns.TypeToString[question.Qtype])
+			source = "upstream"
 			response, err = dh.forwardToGoogleDNS(dnsQuery, r.Context())
 			if err != nil {
-				dh.logger.Printf("Error forwarding to Google DNS: %v", err)
+				dh.logger.Error("Upstream DNS query failed", "error", err)
+				if sampled {
+					dh.logQuery(question, source, dns.RcodeServerFailure, started)
+				}
 				http.Error(w, "Failed to query DNS", http.StatusInternalServerError)
 				return
 			}
+		}
+		if sampled {
+			dh.logQuery(question, source, response.Rcode, started)
 		}
 	}
 
 	// Serialize response
 	responseData, err := response.Pack()
 	if err != nil {
-		dh.logger.Printf("Failed to pack DNS response: %v", err)
+		dh.logger.Error("Failed to pack DNS response", "error", err)
 		http.Error(w, fmt.Sprintf("Failed to pack response: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -333,7 +356,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Write response
 	_, err = w.Write(responseData)
 	if err != nil {
-		dh.logger.Printf("Error writing response: %v", err)
+		dh.logger.Error("Error writing DNS response", "error", err)
 	}
 }
 
@@ -635,7 +658,7 @@ func (dh *DNSHijacker) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	dh.logger.Printf("API: Added DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
+	dh.logger.Info("Records API mutation", "operation", "add", "type", record.Type, "value_count", len(record.Values))
 
 	w.WriteHeader(http.StatusCreated)
 	json.NewEncoder(w).Encode(APIResponse{
@@ -685,7 +708,7 @@ func (dh *DNSHijacker) handleAPIPut(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(APIResponse{Success: false, Message: err.Error()})
 		return
 	}
-	dh.logger.Printf("API: Replaced DNS record: %s %s -> %v", record.Name, record.Type, record.Values)
+	dh.logger.Info("Records API mutation", "operation", "replace", "type", record.Type, "value_count", len(record.Values))
 
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(APIResponse{
@@ -725,7 +748,7 @@ func (dh *DNSHijacker) handleAPIDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dh.logger.Printf("API: Deleted DNS record: %s %s", name, recordType)
+	dh.logger.Info("Records API mutation", "operation", "delete", "type", strings.ToUpper(recordType), "value_count", 0)
 
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(APIResponse{
