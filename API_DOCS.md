@@ -24,10 +24,12 @@ DNS 和健康检查默认在 `:8080` 监听，API 端点默认为 `http://127.0.
 
 ### 鉴权与访问范围
 
-默认管理 listener 只绑定 loopback，未设置 token。使用 `-api-token` 启用鉴权后，API 请求需携带 `Authorization: Bearer <token>`；非 loopback 绑定必须配置 token，否则拒绝启动。下文未带鉴权的示例适用于默认本地配置，配置 token 后需为每次请求添加该请求头（Python 和 JavaScript 示例同样如此）：
+默认管理 listener 只绑定 loopback，未设置 token。Token 必须且只能来自以下三种来源之一：环境变量 `DNSHIJACKER_API_TOKEN`（推荐）、`-api-token-file`（推荐用于 secret 文件）或兼容参数 `-api-token`。`-api-token` 会把 secret 暴露在进程参数中，并在启动时记录警告；配置多个来源会导致启动失败。Token 文件最多读取 64 KiB，最终 token 最多 4096 字节，并移除常规的末尾换行。非 loopback 绑定仍必须得到非空 token，否则拒绝启动。
+
+启用鉴权后，API 请求需携带 `Authorization: Bearer <token>`。下文未带鉴权的示例适用于默认本地配置，配置 token 后需为每次请求添加该请求头（Python 和 JavaScript 示例同样如此）：
 
 ```bash
-./dnshijacker -api-token "$DNSHIJACKER_API_TOKEN"
+DNSHIJACKER_API_TOKEN="your-token" ./dnshijacker
 curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
 ```
 
@@ -44,7 +46,7 @@ docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
 若需宿主机访问，应显式绑定 `0.0.0.0:8081` 并配置 token，仅发布到宿主机 loopback：
 
 ```bash
-docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+docker run --name dnshijacker-admin -d -e DNSHIJACKER_API_TOKEN -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081
 ```
 
 远程管理再通过 TLS 反向代理访问宿主机 `127.0.0.1:8081`。
@@ -500,6 +502,15 @@ API 操作日志除标准日志元数据外，只包含 `operation`、`type` 和
 
 DNS 查询日志由 `-query-log` 控制，默认 `false`。`-query-log-every` 默认 `1`，必须为正整数；开启查询日志后，每 N 个有效单 Question 查询采样 1 个。事件为 info 级别，仍受 `-log-level` 过滤，包含 `qtype`、`source`（`local` 或 `upstream`）、`rcode`、`duration_ms`。`-log-query-names` 默认 `false`，仅开启该项时查询事件才包含 `qname`；默认不记录查询域名。
 
+## DoH 请求保护与 RFC 8484 校验
+
+- `-max-concurrent` 默认 `256`，全局限制 `/dns-query` GET/POST 并发；设为 `0` 禁用。并发已满时立即返回 `429 Too Many Requests` 和 `Retry-After: 1`。
+- `-rate-limit` 默认每个客户端 IP 每秒 `100`，`-rate-burst` 默认 `200`；两者都设为 `0` 时禁用。客户端 IP 仅取 TCP `RemoteAddr`，不信任 `X-Forwarded-For`。
+- 两种限制只作用于 `/dns-query` GET/POST，不作用于 OPTIONS、健康检查和本管理 API。
+- POST 的 `Content-Type` 必须为 `application/dns-message`，允许媒体类型参数。GET 必须恰好包含一个 `dns` 参数，其值必须是 raw、无 padding 的 base64url。
+- 不支持的方法返回 `405 Method Not Allowed` 和 `Allow` 响应头；响应包含 `X-Content-Type-Options: nosniff`。
+- 上游 HTTP 200 响应必须使用 `Content-Type: application/dns-message`，且 DNS 消息必须设置 QR，并与请求的 ID、Question 数量及每个 Question 的 name/type/class 一致。异常上游响应对客户端统一返回通用 `500`，不暴露内部细节。
+
 ## 限制
 
 - API 仅在管理 listener 启用时可用，与 `-hijack` 开关无关；`-admin-address ""` 会关闭管理 listener
@@ -530,10 +541,11 @@ DoH 成功答案的 `Cache-Control: max-age` 使用 Answer、Authority、Additio
 
 ## 安全建议
 
-1. 管理 API 默认只监听 loopback；可配置 `-api-token` 启用 Bearer 鉴权，非 loopback 绑定必须配置 token；无需 API 时用 `-admin-address ""` 关闭
+1. 管理 API 默认只监听 loopback；优先通过 `DNSHIJACKER_API_TOKEN` 或 `-api-token-file` 配置 Bearer 鉴权，避免用会泄漏到进程参数的 `-api-token`；非 loopback 绑定必须配置最终 token；无需 API 时用 `-admin-address ""` 关闭
 2. 远程访问使用 TLS 反向代理加密传输，并限制来源；通过 `-cors-origin` 限制浏览器跨域来源
 3. 变更不持久化，重要记录请写进 `dns_config.json` 而不是只通过 API 添加
 4. 按需保留 API 操作日志并控制日志访问权限；操作事件不包含记录名称和值，不能据此还原完整变更内容
+5. 反向代理部署时，内置限流看到的是直连代理 IP，且不会信任 `X-Forwarded-For`；如需按真实客户端限流，应在可信代理上实施
 
 ## 故障排除
 

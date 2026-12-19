@@ -24,7 +24,9 @@ func queryLocal(t *testing.T, dh *DNSHijacker, query *dns.Msg) *dns.Msg {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	dh.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire)))
+	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire))
+	r.Header.Set("Content-Type", "application/dns-message")
+	dh.ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 	}

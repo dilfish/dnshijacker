@@ -27,7 +27,8 @@ go build -o dnshijacker
 ./dnshijacker -config /path/to/config.json -port :9999
 ./dnshijacker -hijack=false                     # pure proxy; independent management listener remains enabled
 ./dnshijacker -admin-address ""                 # disable the management listener
-./dnshijacker -api-token "$DNSHIJACKER_API_TOKEN" -cors-origin https://admin.example.com
+DNSHIJACKER_API_TOKEN="your-token" ./dnshijacker -cors-origin https://admin.example.com
+./dnshijacker -api-token-file /run/secrets/dnshijacker-api-token
 ```
 
 DNS and health endpoints listen on `:8080` by default. The records API uses a separate management listener at `127.0.0.1:8081`; it is never registered on the DNS listener. Changing `-port` does not change the management address. All enabled listeners must bind successfully before either server starts serving. On a shutdown signal or server failure, both servers shut down gracefully together.
@@ -38,8 +39,12 @@ DNS and health endpoints listen on `:8080` by default. The records API uses a se
 | `-port` | `:8080` | DNS and health listen address; does not change the management port |
 | `-admin-address` | `127.0.0.1:8081` | Separate records API listen address; an empty string disables it |
 | `-hijack` | `true` | Load records from the config file; set `false` to run as a pure proxy |
-| `-api-token` | empty | Require `Authorization: Bearer <token>` for `/api/records`; mandatory for non-loopback management bindings |
+| `-api-token` | empty | Compatibility token source for `/api/records`; exposes the secret in process arguments and emits a warning, so prefer the environment or a file |
+| `-api-token-file` | empty | Recommended token source: read a secret file of at most 64 KiB; token length is at most 4096 bytes and a conventional trailing line ending is removed |
 | `-cors-origin` | `*` | Allowed CORS origin for DNS and records endpoints; restrict this in exposed deployments |
+| `-max-concurrent` | `256` | Maximum global concurrent `/dns-query` GET/POST requests; `0` disables this limit |
+| `-rate-limit` | `100` | Sustained `/dns-query` GET/POST requests per second per client IP |
+| `-rate-burst` | `200` | Per-client burst capacity; set both rate options to `0` to disable rate limiting |
 | `-log-level` | `info` | Minimum application log level: `debug`, `info`, `warn` or `error` |
 | `-log-format` | `text` | Structured application log format: `text` or `json` |
 | `-query-log` | `false` | Enable DNS query events at info level |
@@ -67,6 +72,8 @@ API operation events contain only `operation`, `type` and `value_count` as opera
 
 #### POST Request (Recommended)
 
+POST requires `Content-Type: application/dns-message`; media type parameters are accepted.
+
 These examples query the locally configured `example.com` A record with hijacking enabled. Ensure that record exists before running them, so the query is answered locally. Ordinary `dig @127.0.0.1 -p 8080` sends DNS over UDP/TCP and cannot query this HTTP listener.
 
 Create a DNS message with Python's standard library, then POST the wire bytes:
@@ -78,7 +85,7 @@ curl --fail --show-error --max-time 5 --data-binary @query.bin -H "Content-Type:
 
 #### GET Request
 
-Send a base64url-encoded DNS query as a query parameter:
+Send exactly one `dns` query parameter containing raw, unpadded base64url DNS wire data. Padded base64url, ordinary base64 and duplicate `dns` parameters are rejected.
 
 ```bash
 # Example: Query for example.com
@@ -90,6 +97,8 @@ The DoH response is binary DNS wire data. Print it as hex using only the Python 
 ```bash
 python3 -c 'import pathlib; print(pathlib.Path("response.bin").read_bytes().hex())'
 ```
+
+Unsupported methods return `405 Method Not Allowed` with an `Allow` header. Responses include `X-Content-Type-Options: nosniff`. Concurrency and per-client rate limits apply only to `/dns-query` GET and POST, not OPTIONS, health checks or the management API. A full global concurrency budget is rejected immediately with `429 Too Many Requests` and `Retry-After: 1`.
 
 ### Health Check Endpoint
 
@@ -116,7 +125,7 @@ curl http://127.0.0.1:8081/api/records
 curl -X POST http://127.0.0.1:8081/api/records -H "Content-Type: application/json" -d '{"name":"dev.example.com","type":"A","values":["127.0.0.1"]}'
 ```
 
-These examples use the default local listener without a token. When `-api-token` is configured, include `-H "Authorization: Bearer $DNSHIJACKER_API_TOKEN"` on API requests. Non-loopback management bindings require a token. Use a TLS reverse proxy for remote access.
+These examples use the default local listener without a token. A token may come from exactly one of `DNSHIJACKER_API_TOKEN` (recommended), `-api-token-file` (recommended for secret files), or `-api-token` (compatibility only; it exposes the token in process arguments and logs a warning). Configuring multiple sources is a startup error. Token files are limited to 64 KiB, the resulting token to 4096 bytes, and a conventional trailing line ending is removed. When a token is configured, include `-H "Authorization: Bearer $DNSHIJACKER_API_TOKEN"` on API requests. A non-loopback management binding still requires a final non-empty token. Use a TLS reverse proxy for remote access.
 
 Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json` when hijacking is enabled.
 
@@ -197,7 +206,8 @@ req.end(queryBuffer);
 ### Main Components
 
 1. **`DNSHijacker.ServeHTTP`** (`hijack.go`): DoH handler behind `/dns-query`
-   - CORS headers, GET (`?dns=`) and POST (`application/dns-message`) parsing
+   - CORS headers, strict RFC 8484 GET (`?dns=` raw unpadded base64url) and POST (`application/dns-message`) parsing
+   - Global concurrency and per-client-IP rate protection for GET/POST
    - Looks up hijacked records, otherwise forwards to the configured upstream
    - Sets `Cache-Control: max-age=<minimum TTL>` for successful answers, using all ordinary records in Answer, Authority and Additional; OPT is ignored
    - Zero TTL, truncated responses, errors, NXDOMAIN and NODATA use `Cache-Control: no-store`
@@ -214,7 +224,7 @@ req.end(queryBuffer);
    - Values that cannot be represented are skipped and logged
 
 4. **`forwardToGoogleDNS`**: POSTs the original wire query to the `dnsApi` endpoint
-   (name is historical; the endpoint is configurable)
+   (name is historical; the endpoint is configurable). A successful upstream response must use `Content-Type: application/dns-message`, set the DNS QR bit, and match the request ID and Question count/name/type/class; violations produce a generic `500` response
 
 5. **`APIHandler`**: `/api/records` CRUD endpoint on the optional, separate management listener
 
@@ -269,7 +279,9 @@ Test coverage:
 2. **CORS**: Defaults to all origins; use `-cors-origin` to restrict browser access. CORS is not authentication
 3. **Input Validation**: Validates DNS query format
 4. **Error Handling**: Graceful error responses without exposing internals
-5. **Management API**: Defaults to loopback; disable with `-admin-address ""` if unused. Non-loopback bindings require `-api-token`; use TLS for remote access
+5. **Resource protection**: Global concurrency defaults to 256 requests and rate limiting defaults to 100 requests/second with burst 200 per directly connected client IP
+6. **Client IP trust**: Rate limiting uses TCP `RemoteAddr` and never trusts `X-Forwarded-For`. Behind a reverse proxy it therefore sees the proxy IP; enforce real-client limits at the trusted proxy if needed
+7. **Management API**: Defaults to loopback; disable with `-admin-address ""` if unused. Non-loopback bindings require a token; prefer `DNSHIJACKER_API_TOKEN` or `-api-token-file`, and use TLS for remote access
 
 ## Production Deployment
 
@@ -321,7 +333,7 @@ docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
 To reach the API from the Docker host, explicitly bind it to `0.0.0.0:8081`, configure a token, and publish it only on host loopback:
 
 ```bash
-docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+docker run --name dnshijacker-admin -d -e DNSHIJACKER_API_TOKEN -p 8080:8080 -p 127.0.0.1:8081:8081 -v "$PWD/dns_config.json:/app/dns_config.json:ro" dnshijacker -admin-address 0.0.0.0:8081
 curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
 ```
 
@@ -337,19 +349,21 @@ server {
     ssl_certificate /path/to/cert.pem;
     ssl_certificate_key /path/to/key.pem;
 
-    location /dns-query {
+location /dns-query {
         proxy_pass http://localhost:8080;
         proxy_set_header Content-Type "application/dns-message";
     }
 }
 ```
 
+The built-in limiter keys clients by the direct TCP peer and does not trust `X-Forwarded-For`, so this topology limits the nginx proxy IP rather than each original client. If per-real-client limits are required, configure them on the trusted reverse proxy.
+
 ## Limitations
 
 1. No wildcard records; CNAME chains resolve local targets only. External targets return aliases without upstream expansion.
 2. Records added through the API are kept in memory and lost on restart; `dns_config.json` is never rewritten
 3. API bearer authentication is optional on loopback and mandatory for non-loopback bindings; there is no built-in TLS or role-based authorization
-4. No query caching (relies on HTTP Cache-Control headers) and no rate limiting
+4. No query caching (relies on HTTP Cache-Control headers); built-in rate limiting identifies only directly connected client IPs
 5. Single instance only (no clustering support)
 6. No EDNS(0)/DNSSEC handling: hijacked answers carry no OPT record and no SOA
 
@@ -357,7 +371,6 @@ server {
 
 - [ ] Support for multiple DNS backends
 - [ ] Built-in caching layer
-- [ ] Rate limiting
 - [ ] Custom certificate support
 - [ ] Persist API changes back to the config file (or a datastore)
 - [ ] Metrics export (Prometheus format)

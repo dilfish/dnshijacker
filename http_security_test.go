@@ -56,7 +56,11 @@ func TestHTTPSecurityDNSRequestLimits(t *testing.T) {
 					reader = nil
 				}
 				rr := httptest.NewRecorder()
-				securityHijacker().ServeHTTP(rr, httptest.NewRequest(method, target, reader))
+				r := httptest.NewRequest(method, target, reader)
+				if method == http.MethodPost {
+					r.Header.Set("Content-Type", "application/dns-message")
+				}
+				securityHijacker().ServeHTTP(rr, r)
 				want := http.StatusOK
 				if size > maxDNSMessageSize {
 					want = http.StatusRequestEntityTooLarge
@@ -167,6 +171,7 @@ func TestHTTPSecurityUpstreamOversizedValidPrefix(t *testing.T) {
 		t.Fatalf("test requires a valid DNS prefix: %v", err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/dns-message")
 		w.Write(body)
 	}))
 	defer server.Close()
@@ -176,7 +181,9 @@ func TestHTTPSecurityUpstreamOversizedValidPrefix(t *testing.T) {
 		t.Fatal("oversized response with valid DNS prefix accepted")
 	}
 	rr := httptest.NewRecorder()
-	dh.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire)))
+	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire))
+	r.Header.Set("Content-Type", "application/dns-message")
+	dh.ServeHTTP(rr, r)
 	if rr.Code != http.StatusInternalServerError || rr.Body.String() != "Failed to query DNS\n" {
 		t.Fatal("upstream failure must return the generic error")
 	}
@@ -200,7 +207,9 @@ func TestHTTPSecurityUpstreamErrorDoesNotLeak(t *testing.T) {
 		t.Fatal("upstream error must contain status only")
 	}
 	rr := httptest.NewRecorder()
-	dh.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire)))
+	r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(wire))
+	r.Header.Set("Content-Type", "application/dns-message")
+	dh.ServeHTTP(rr, r)
 	if rr.Code != http.StatusInternalServerError || rr.Body.String() != "Failed to query DNS\n" {
 		t.Fatal("upstream failure must return the generic error")
 	}
@@ -224,9 +233,13 @@ func TestHTTPSecurityUpstreamAge(t *testing.T) {
 		{"overflow", "18446744073709551616", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			queryWire := securityQuery(t)
+			query := new(dns.Msg)
+			if err := query.Unpack(queryWire); err != nil {
+				t.Fatal(err)
+			}
 			reply := new(dns.Msg)
-			reply.SetQuestion("security.example.", dns.TypeA)
-			reply.Response = true
+			reply.SetReply(query)
 			for _, section := range []*[]dns.RR{&reply.Answer, &reply.Ns, &reply.Extra} {
 				*section = append(*section, &dns.TXT{
 					Hdr: dns.RR_Header{Name: "security.example.", Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
@@ -240,6 +253,7 @@ func TestHTTPSecurityUpstreamAge(t *testing.T) {
 				t.Fatal(err)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/dns-message")
 				if tc.age != "" {
 					w.Header().Set("Age", tc.age)
 				}
@@ -248,7 +262,7 @@ func TestHTTPSecurityUpstreamAge(t *testing.T) {
 			defer server.Close()
 			dh := securityHijacker()
 			dh.dnsApi = server.URL
-			response, err := dh.forwardToGoogleDNS(securityQuery(t))
+			response, err := dh.forwardToGoogleDNS(queryWire)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -287,6 +301,7 @@ func TestHTTPSecurityUpstreamTimeoutAndCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			r := httptest.NewRequest(http.MethodPost, "/dns-query", bytes.NewReader(securityQuery(t))).WithContext(ctx)
+			r.Header.Set("Content-Type", "application/dns-message")
 			rr := httptest.NewRecorder()
 			done := make(chan struct{})
 			go func() {

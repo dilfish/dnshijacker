@@ -55,6 +55,8 @@ type DNSHijacker struct {
 	queryLogEvery  uint64
 	logQueryNames  bool
 	queryCounter   atomic.Uint64
+	requestSlots   chan struct{}
+	requestLimiter *requestLimiter
 }
 
 // NewDNSHijacker creates a new DNS hijacker instance
@@ -259,6 +261,7 @@ func (dh *DNSHijacker) BuildDNSResponse(query *dns.Msg, records []DNSRecord) *dn
 // ServeHTTP implements the http.Handler interface
 func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	var dnsQuery []byte
 	var err error
 
@@ -268,7 +271,7 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		origin = "*"
 	}
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS, POST")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS, POST")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 
 	// Handle OPTIONS request for CORS preflight
@@ -276,6 +279,16 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, OPTIONS, POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	release, allowed := dh.acquireRequest(w, r)
+	if !allowed {
+		return
+	}
+	defer release()
 
 	// Extract DNS query based on method
 	if r.Method == http.MethodGet {
@@ -285,6 +298,10 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if r.Method == http.MethodPost {
+		if normalizeMediaType(r.Header.Get("Content-Type")) != "application/dns-message" {
+			http.Error(w, "Content-Type must be application/dns-message", http.StatusUnsupportedMediaType)
+			return
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxDNSMessageSize)
 		defer r.Body.Close()
 		dnsQuery, err = io.ReadAll(r.Body)
@@ -292,9 +309,6 @@ func (dh *DNSHijacker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("Failed to read body: %v", err), requestBodyErrorStatus(err))
 			return
 		}
-	} else {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
 	}
 
 	if len(dnsQuery) == 0 {
@@ -395,6 +409,9 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.C
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("DNS API returned status %d", resp.StatusCode)
 	}
+	if normalizeMediaType(resp.Header.Get("Content-Type")) != "application/dns-message" {
+		return nil, fmt.Errorf("DNS API returned invalid Content-Type")
+	}
 
 	responseData, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseSize+1))
 	if err != nil {
@@ -409,6 +426,13 @@ func (dh *DNSHijacker) forwardToGoogleDNS(dnsQuery []byte, contexts ...context.C
 	err = response.Unpack(responseData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DNS response: %v", err)
+	}
+	query := new(dns.Msg)
+	if err := query.Unpack(dnsQuery); err != nil {
+		return nil, fmt.Errorf("failed to validate original DNS query: %v", err)
+	}
+	if err := validateUpstreamResponse(query, response); err != nil {
+		return nil, err
 	}
 	if ageHeader := resp.Header.Get("Age"); ageHeader != "" {
 		age, ageErr := strconv.ParseUint(strings.TrimSpace(ageHeader), 10, 64)
@@ -808,20 +832,19 @@ func validateAPIRequest(req *APIRequest) error {
 // extractDNSQueryFromGET extracts DNS query from GET request
 // According to RFC 8484, the query can be in base64url format in the "dns" parameter
 func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
-	queryParam := r.URL.Query().Get("dns")
-	if queryParam == "" {
+	queryParams, exists := r.URL.Query()["dns"]
+	if !exists || len(queryParams) != 1 || queryParams[0] == "" {
 		return nil, fmt.Errorf("missing 'dns' query parameter")
+	}
+	queryParam := queryParams[0]
+	if strings.Contains(queryParam, "=") {
+		return nil, fmt.Errorf("'dns' must use unpadded base64url encoding")
 	}
 	if len(queryParam) > base64.URLEncoding.EncodedLen(maxDNSMessageSize) {
 		return nil, &http.MaxBytesError{Limit: maxDNSMessageSize}
 	}
 
-	// Decode from base64url
-	// Add padding if necessary
-	paddingNeeded := (4 - len(queryParam)%4) % 4
-	queryParam += strings.Repeat("=", paddingNeeded)
-
-	dnsQuery, err := base64.URLEncoding.DecodeString(queryParam)
+	dnsQuery, err := base64.RawURLEncoding.DecodeString(queryParam)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode base64: %v", err)
 	}
@@ -830,6 +853,25 @@ func extractDNSQueryFromGET(r *http.Request) ([]byte, error) {
 	}
 
 	return dnsQuery, nil
+}
+
+func validateUpstreamResponse(query, response *dns.Msg) error {
+	if !response.Response {
+		return fmt.Errorf("DNS API returned a query instead of a response")
+	}
+	if response.Id != query.Id {
+		return fmt.Errorf("DNS API response ID does not match query")
+	}
+	if len(response.Question) != len(query.Question) {
+		return fmt.Errorf("DNS API response question count does not match query")
+	}
+	for i := range query.Question {
+		got, want := response.Question[i], query.Question[i]
+		if !strings.EqualFold(got.Name, want.Name) || got.Qtype != want.Qtype || got.Qclass != want.Qclass {
+			return fmt.Errorf("DNS API response question does not match query")
+		}
+	}
+	return nil
 }
 
 // normalizeDomainValue validates a configured domain value and returns it as a

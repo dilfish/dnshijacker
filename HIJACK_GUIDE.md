@@ -144,6 +144,12 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 
 所有启用的 listener 都成功绑定后才开始提供服务；任一绑定失败都会终止启动。收到退出信号或任一 server 运行失败时，两个 server 共同优雅关闭。
 
+### 5. 请求并发与速率限制
+
+`-max-concurrent` 默认 `256`，全局限制 `/dns-query` GET/POST 的同时处理数；设为 `0` 禁用。并发已满时请求会被立即拒绝，返回 `429 Too Many Requests` 和 `Retry-After: 1`。
+
+`-rate-limit` 默认按每个客户端 IP 每秒 `100` 次，`-rate-burst` 默认 `200`；两者都设为 `0` 可禁用。客户端 IP 来自 TCP `RemoteAddr`，服务不信任 `X-Forwarded-For`。并发和速率限制均不作用于 OPTIONS、健康检查或管理 API。
+
 ## 测试劫持功能
 
 ### 使用 curl 测试
@@ -152,13 +158,15 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 
 #### 方法 1：GET 预编码查询
 
+GET 必须恰好提供一个 `dns` 参数，且值为 raw、无 `=` padding 的 base64url DNS wire message：
+
 ```bash
 curl --fail --show-error --max-time 5 -H "Accept: application/dns-message" "http://127.0.0.1:8080/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE" --output response.bin
 ```
 
 #### 方法 2：POST 二进制查询
 
-使用 Python 标准库生成 `query.bin`，无需额外依赖：
+使用 Python 标准库生成 `query.bin`，无需额外依赖。POST 的 `Content-Type` 必须为 `application/dns-message`，允许附带媒体类型参数：
 
 ```bash
 python3 -c 'import base64, pathlib; pathlib.Path("query.bin").write_bytes(base64.urlsafe_b64decode("AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE="))'
@@ -170,6 +178,8 @@ curl --fail --show-error --max-time 5 --data-binary @query.bin -H "Content-Type:
 ```bash
 python3 -c 'import pathlib; print(pathlib.Path("response.bin").read_bytes().hex())'
 ```
+
+不支持的方法返回 `405 Method Not Allowed` 并携带 `Allow`；响应包含 `X-Content-Type-Options: nosniff`。上游返回 HTTP 200 时，其 Content-Type 必须为 `application/dns-message`，DNS 消息必须设置 QR，且 ID、Question 数量以及 name/type/class 都必须与请求匹配；异常上游响应统一转换为通用 `500`。
 
 ### 使用 Python 测试
 
@@ -345,8 +355,9 @@ API 操作事件除标准日志元数据外，只包含 `operation`、`type`、`
 2. **输入验证**：IP 地址和域名在构造响应前会经过校验，非法值被跳过并记日志
 3. **日志信息**：查询日志默认关闭，开启后可采样；默认不记录查询域名，`-log-query-names` 会显式开启该字段，日志访问权限需按实际内容控制
 4. **CORS 头**：默认允许所有来源，可用 `-cors-origin` 限制；CORS 不能代替鉴权
-5. **API 鉴权**：管理 API 默认仅监听 `127.0.0.1:8081`，可用 `-api-token` 启用 Bearer 鉴权，请求需携带 `Authorization: Bearer <token>`。非 loopback 绑定必须配置 token，否则拒绝启动；远程访问应经过 TLS 反向代理。无需管理 API 时使用 `-admin-address ""` 关闭
+5. **API 鉴权**：管理 API 默认仅监听 `127.0.0.1:8081`。Token 三选一：环境变量 `DNSHIJACKER_API_TOKEN`（推荐）、`-api-token-file`（推荐 secret 文件）或兼容参数 `-api-token`；多来源冲突会启动失败。命令行参数会泄漏到进程参数并触发警告。Token 文件最多读取 64 KiB，token 最多 4096 字节，常规末尾换行会被移除。非 loopback 绑定仍必须配置最终 token，否则拒绝启动；远程访问应经过 TLS 反向代理。无需管理 API 时使用 `-admin-address ""` 关闭
 6. **变更持久化**：API 变更只存在内存里，重启丢失，重要记录应写入配置文件
+7. **反向代理限流**：内置限流只使用 TCP `RemoteAddr` 且不信任 `X-Forwarded-For`，反向代理部署时会按直连代理 IP 限流；如需按真实客户端限流，请在可信代理上实施
 
 ## 生产部署
 
@@ -373,7 +384,7 @@ docker exec dnshijacker wget -qO- http://127.0.0.1:8081/api/records
 若需从宿主机访问，显式绑定 `0.0.0.0:8081` 并配置 token，同时仅映射到宿主机 loopback：
 
 ```bash
-docker run --name dnshijacker-admin -d -p 8080:8080 -p 127.0.0.1:8081:8081 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker -admin-address 0.0.0.0:8081 -api-token "$DNSHIJACKER_API_TOKEN"
+docker run --name dnshijacker-admin -d -e DNSHIJACKER_API_TOKEN -p 8080:8080 -p 127.0.0.1:8081:8081 -v /path/to/dns_config.json:/app/dns_config.json:ro dnshijacker -admin-address 0.0.0.0:8081
 curl -H "Authorization: Bearer $DNSHIJACKER_API_TOKEN" http://127.0.0.1:8081/api/records
 ```
 
@@ -424,6 +435,8 @@ server {
     }
 }
 ```
+
+该部署下内置限流识别的是 nginx 的直连 IP，而不是真实客户端；需要真实客户端粒度时，应在可信 nginx 上配置限流。
 
 ## 常见用例
 

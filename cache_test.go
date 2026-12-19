@@ -71,7 +71,11 @@ func TestHandlerCacheHeaders(t *testing.T) {
 			body = bytes.NewReader(wire)
 		}
 		w := httptest.NewRecorder()
-		dh.ServeHTTP(w, httptest.NewRequest(method, url, body))
+		r := httptest.NewRequest(method, url, body)
+		if method == http.MethodPost {
+			r.Header.Set("Content-Type", "application/dns-message")
+		}
+		dh.ServeHTTP(w, r)
 		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "max-age=20" {
 			t.Fatalf("%s: %d %s", method, w.Code, w.Header().Get("Cache-Control"))
 		}
@@ -86,13 +90,16 @@ func TestHandlerCacheHeaders(t *testing.T) {
 		m := new(dns.Msg)
 		m.SetRcode(q, dns.RcodeNameError)
 		wire, _ = m.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
 		w.Write(wire)
 	}))
 	defer upstream.Close()
 	dh.dnsApi = upstream.URL
 	wire, _ := makeDNSQuery("missing.example", dns.TypeA).Pack()
 	w := httptest.NewRecorder()
-	dh.ServeHTTP(w, httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire)))
+	r := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+	r.Header.Set("Content-Type", "application/dns-message")
+	dh.ServeHTTP(w, r)
 	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("negative response is cacheable")
 	}

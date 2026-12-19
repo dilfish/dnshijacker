@@ -21,6 +21,16 @@
 - [x] 使用显式 `http.Server`
   - [x] 配置 `ReadHeaderTimeout`、`ReadTimeout`、`WriteTimeout`、`IdleTimeout`
   - [x] 支持 SIGINT/SIGTERM 和优雅关闭
+- [x] 增加 DNS 请求并发和速率保护
+  - [x] `-max-concurrent` 默认 256，设为 0 禁用；全局并发满时立即返回 429 和 `Retry-After: 1`
+  - [x] `-rate-limit` 默认每客户端 IP 每秒 100，`-rate-burst` 默认 200；两者为 0 时禁用
+  - [x] 只限制 `/dns-query` GET/POST，不限制 OPTIONS、健康检查和管理 API
+  - [x] 按 TCP `RemoteAddr` 识别客户端，不信任 `X-Forwarded-For`
+- [x] 加固管理 API Token 来源
+  - [x] 支持 `DNSHIJACKER_API_TOKEN`、`-api-token-file` 和兼容参数 `-api-token`，多来源冲突启动失败
+  - [x] 对命令行 token 的进程参数泄漏风险给出警告
+  - [x] Token 文件最多读取 64 KiB，token 最多 4096 字节，并移除常规末尾换行
+  - [x] 非 loopback 管理地址仍要求最终 token
 
 ## P1：配置与 DNS 数据正确性
 
@@ -45,6 +55,12 @@
   - [x] 空 Question 返回 `FORMERR`
   - [x] 多 Question 返回 `FORMERR`
   - [x] 增加对应测试
+- [x] 严格执行 RFC 8484 HTTP 语义
+  - [x] POST 仅接受 `application/dns-message`（允许媒体类型参数）
+  - [x] GET 要求恰好一个 `dns` 参数，且为 raw、无 padding 的 base64url
+  - [x] 不支持的方法返回 405 和 `Allow`，响应增加 `X-Content-Type-Options: nosniff`
+  - [x] 校验上游 200 响应的 Content-Type、QR、ID 和 Question count/name/type/class
+  - [x] 异常上游响应统一返回通用 500
 - [x] 处理本地记录存在但所有值非法的情况
   - [x] 在写入阶段拒绝非法记录
   - [x] 构造响应后没有有效 Answer 时返回 SERVFAIL

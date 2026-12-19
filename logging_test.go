@@ -132,6 +132,7 @@ func TestUpstreamQueryLogs(t *testing.T) {
 				reply := new(dns.Msg)
 				reply.SetRcode(query, dns.RcodeNameError)
 				wire, _ = reply.Pack()
+				w.Header().Set("Content-Type", "application/dns-message")
 				w.Write(wire)
 			}))
 			defer server.Close()
@@ -141,7 +142,9 @@ func TestUpstreamQueryLogs(t *testing.T) {
 			dh.queryLog, dh.dnsApi = true, server.URL
 			wire, _ := makeDNSQuery("private.example", dns.TypeA).Pack()
 			w := httptest.NewRecorder()
-			dh.ServeHTTP(w, httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire)))
+			r := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+			r.Header.Set("Content-Type", "application/dns-message")
+			dh.ServeHTTP(w, r)
 			wantCode, wantStatus := "NXDOMAIN", http.StatusOK
 			if fail {
 				wantCode, wantStatus = "SERVFAIL", http.StatusInternalServerError
@@ -180,7 +183,9 @@ func TestConcurrentQuerySampling(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			w := httptest.NewRecorder()
-			dh.ServeHTTP(w, httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire)))
+			r := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+			r.Header.Set("Content-Type", "application/dns-message")
+			dh.ServeHTTP(w, r)
 			if w.Code != http.StatusOK {
 				t.Errorf("HTTP %d", w.Code)
 			}

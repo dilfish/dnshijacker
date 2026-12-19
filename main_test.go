@@ -131,6 +131,7 @@ func TestDNSQueryHandlerEmptyBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Content-Type", "application/dns-message")
 
 	rr := httptest.NewRecorder()
 	hijacker.ServeHTTP(rr, req)
@@ -846,6 +847,7 @@ func TestServeHTTPForwardsToUpstream(t *testing.T) {
 
 	wire, _ := makeDNSQuery("example.com", dns.TypeA).Pack()
 	req := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+	req.Header.Set("Content-Type", "application/dns-message")
 	rr := httptest.NewRecorder()
 	dh.ServeHTTP(rr, req)
 
@@ -872,6 +874,7 @@ func TestServeHTTPForwardingError(t *testing.T) {
 
 	wire, _ := makeDNSQuery("example.com", dns.TypeA).Pack()
 	req := httptest.NewRequest("POST", "/dns-query", bytes.NewReader(wire))
+	req.Header.Set("Content-Type", "application/dns-message")
 	rr := httptest.NewRecorder()
 	dh.ServeHTTP(rr, req)
 
