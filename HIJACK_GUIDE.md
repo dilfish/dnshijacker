@@ -36,9 +36,10 @@ DNS 劫持功能允许你配置特定的 DNS 记录，当客户端查询这些�
 字段说明（标准 JSON，不支持注释）：
 
 - `name`：要劫持的域名。子域名需逐条列出，不支持通配符。
-- `type`：记录类型，支持 `A`、`AAAA`、`CNAME`、`TXT`、`MX`。
+- `type`：记录类型，支持 `A`、`AAAA`、`CNAME`、`TXT`、`MX`、`NS`、`PTR`、`SRV`、`CAA`、`HTTPS`、`SVCB`。
 - `ttl`：生存时间（秒）。
 - `values`：记录值数组，A 为 IPv4、AAAA 为 IPv6、CNAME 为主机名、TXT 为文本、MX 为 `"<优先级> <主机名>"`。
+- NS、PTR 使用域名；SRV 使用 `"<priority> <weight> <port> <target>"`；CAA、HTTPS、SVCB 使用标准 zone-file RDATA，例如 `0 issue "letsencrypt.org"` 和 `1 svc.example. alpn="h2,h3" port="443"`。
 
 补充说明：
 

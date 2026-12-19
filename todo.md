@@ -34,8 +34,14 @@
 
 ## P1：配置与 DNS 数据正确性
 
+- [x] 提供显式配置导出 API
+  - [x] 管理端口 `GET /api/config` 导出当前上游地址和完整记录快照
+  - [x] 导出结果确定性排序、保留每条记录的 TTL，不自动写磁盘
+- [x] 扩展 DNS 记录类型
+  - [x] 支持 NS、PTR、SRV、CAA
+  - [x] 支持 HTTPS、SVCB 标准 RDATA 文本
 - [x] 统一校验配置文件和 API 写入的 DNS 记录
-  - [x] 校验支持的记录类型：A、AAAA、CNAME、TXT、MX
+  - [x] 校验支持的记录类型：A、AAAA、CNAME、TXT、MX、NS、PTR、SRV、CAA、HTTPS、SVCB
   - [x] 校验域名格式
   - [x] 校验 A/AAAA 地址
   - [x] 校验 CNAME/MX 目标及 MX preference
@@ -67,6 +73,8 @@
 
 ## P1：并发与状态一致性
 
+- [x] 按职责拆分原单体 `hijack.go`
+  - [x] 分离核心状态、DoH handler、上游客户端、记录 API 和 DNS 响应构造
 - [x] 让 PUT 替换操作原子化
   - [x] 增加单次持有写锁的 `ReplaceRecord` 方法
   - [x] 避免“删除旧记录”和“添加新记录”之间的短暂空窗

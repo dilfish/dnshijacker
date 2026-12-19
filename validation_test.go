@@ -43,7 +43,7 @@ func TestValidateDNSRecordErrors(t *testing.T) {
 		{"empty name", func(r *DNSRecord) { r.Name = "  " }, "name"},
 		{"invalid name", func(r *DNSRecord) { r.Name = "bad..example" }, "name"},
 		{"long label", func(r *DNSRecord) { r.Name = strings.Repeat("a", 64) + ".com" }, "name"},
-		{"unsupported type", func(r *DNSRecord) { r.Type = "NS" }, "type"},
+		{"unsupported type", func(r *DNSRecord) { r.Type = "SOA" }, "type"},
 		{"missing type", func(r *DNSRecord) { r.Type = " " }, "type"},
 		{"TTL overflow", func(r *DNSRecord) { r.TTL = 2147483648 }, "TTL"},
 		{"no values", func(r *DNSRecord) { r.Values = nil }, "values"},

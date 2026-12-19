@@ -46,6 +46,7 @@ func dnsMux(dh *DNSHijacker) *http.ServeMux {
 func adminMux(dh *DNSHijacker) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/records", dh.APIHandler)
+	mux.HandleFunc("/api/config", dh.APIConfigHandler)
 	return mux
 }
 

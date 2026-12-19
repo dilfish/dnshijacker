@@ -8,7 +8,7 @@ A DNS over HTTP (DoH) proxy in Go with optional record hijacking. Queries that m
 - **Dual Protocol Support**: 
   - GET requests with base64url-encoded DNS queries
   - POST requests with DNS messages in the request body
-- **Record Hijacking**: Answer A, AAAA, CNAME, TXT and MX queries from `dns_config.json` or the `/api/records` CRUD API
+- **Record Hijacking**: Answer A, AAAA, CNAME, TXT, MX, NS, PTR, SRV, CAA, HTTPS and SVCB queries from `dns_config.json` or the records API
 - **Configurable Upstream**: Point `dnsApi` at any RFC 8484 endpoint
 - **CORS Enabled**: Allows cross-origin requests for browser-based DNS clients
 - **Health Check Endpoint**: Built-in `/health` endpoint for monitoring
@@ -129,6 +129,14 @@ These examples use the default local listener without a token. A token may come 
 
 Changes made through the API live in memory only: restarting the process drops them and re-loads `dns_config.json` when hijacking is enabled.
 
+Export the current in-memory configuration without writing to disk:
+
+```bash
+curl --fail --show-error http://127.0.0.1:8081/api/config --output dns_config.export.json
+```
+
+The export preserves individual record entries and TTLs, uses deterministic ordering, and can be passed back with `-config`. Add the same Bearer header used by the records API when authentication is enabled.
+
 ## Using with Python
 
 Install the HTTP client and DNS parser dependencies:
@@ -205,7 +213,7 @@ req.end(queryBuffer);
 
 ### Main Components
 
-1. **`DNSHijacker.ServeHTTP`** (`hijack.go`): DoH handler behind `/dns-query`
+1. **`DNSHijacker.ServeHTTP`** (`doh_handler.go`): DoH handler behind `/dns-query`
    - CORS headers, strict RFC 8484 GET (`?dns=` raw unpadded base64url) and POST (`application/dns-message`) parsing
    - Global concurrency and per-client-IP rate protection for GET/POST
    - Looks up hijacked records, otherwise forwards to the configured upstream
@@ -213,20 +221,20 @@ req.end(queryBuffer);
    - Zero TTL, truncated responses, errors, NXDOMAIN and NODATA use `Cache-Control: no-store`
    - Upstream HTTP `Age` reduces record TTLs before the response and cache lifetime are calculated; there is no in-memory query cache
 
-2. **Record store**: `map["fqdn:TYPE"][]DNSRecord` guarded by a `sync.RWMutex`
+2. **Record store** (`core.go`, `records.go`): `map["fqdn:TYPE"][]DNSRecord` guarded by a `sync.RWMutex`
    - `LoadConfig` reads the JSON config file at startup
    - `AddRecord` / `ReplaceRecord` validate changes before committing them; `GetRecords` returns a deep copy
 
-3. **`BuildDNSResponse`**: turns stored records into DNS answers
-   - A/AAAA values are validated as IPv4/IPv6 addresses
+3. **`BuildDNSResponse`** (`dns_response.go`): turns stored records into DNS answers
+   - Record values are validated and normalized before storage
    - CNAME targets and MX hosts are normalized to FQDN (non-FQDN values would fail to pack)
    - TXT values longer than 255 bytes are split into several `<character-string>`s
    - Values that cannot be represented are skipped and logged
 
-4. **`forwardToGoogleDNS`**: POSTs the original wire query to the `dnsApi` endpoint
+4. **`forwardToGoogleDNS`** (`doh_handler.go`): POSTs the original wire query to the `dnsApi` endpoint
    (name is historical; the endpoint is configurable). A successful upstream response must use `Content-Type: application/dns-message`, set the DNS QR bit, and match the request ID and Question count/name/type/class; violations produce a generic `500` response
 
-5. **`APIHandler`**: `/api/records` CRUD endpoint on the optional, separate management listener
+5. **`APIHandler`** (`records_api.go`): `/api/records` CRUD endpoint on the optional, separate management listener; `/api/config` exports a configuration snapshot
 
 6. **`healthCheckHandler`**: `/health` service status
 
@@ -247,6 +255,7 @@ Startup flags, including logging controls, are listed under [Run](#run). The con
 - Records support `A`, `AAAA`, `CNAME`, `TXT` and `MX`; an `MX` value is `"<preference> <host>"`.
 - Matching uses name + type, without wildcards. If no direct record exists, queries can follow local CNAME records, including A/AAAA queries. Local targets are included in the answer; external targets return the CNAME chain for the client's resolver to follow. Chains are limited to 16 aliases; cycles or longer chains return SERVFAIL. Explicit CNAME queries return just the queried alias.
 - Configuration and API writes share validation: supported types only, valid names and values, TTL at most 2147483647, at most 256 values per record and 10000 values in the store. Duplicate values and CNAME coexistence with other types are rejected. Configuration TTL 0 is preserved; the API continues to default TTL 0 to 300.
+- NS and PTR values are domain names. SRV uses `<priority> <weight> <port> <target>`. CAA and HTTPS/SVCB use standard zone-file RDATA; for example `0 issue "letsencrypt.org"` and `1 svc.example. alpn="h2,h3" port="443"`.
 - Invalid or missing configuration prevents startup when hijacking is enabled. A failed reload preserves the last valid configuration. With `-hijack=false`, configuration loading is skipped and API records do not affect DNS responses.
 - `/health` and `/healthz` report process health. `/readyz` reports whether initialization succeeded, including pure proxy mode; it does not probe the upstream resolver.
 
@@ -263,7 +272,7 @@ Test coverage:
 - Health check endpoint and CORS headers
 - DNS query extraction from GET/POST and error handling
 - Config loading and record store (add/get/delete)
-- DNS answer building for A/AAAA/CNAME/TXT/MX, including FQDN normalization and TXT chunking
+- DNS answer building for all supported record types, including FQDN normalization, TXT chunking and HTTPS/SVCB parameters
 - Hijacked vs. forwarded queries end to end, and `/api/records` CRUD
 
 ## Performance

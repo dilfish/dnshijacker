@@ -2,6 +2,8 @@
 
 本文档描述了 DNSHijacker 的 HTTP API 端点，用于管理 DNS 记录（CRUD 操作）。
 
+管理 listener 还提供 `GET /api/config`，用于下载当前内存配置快照。该操作不会写入服务器文件系统；启用 Bearer Token 时使用与 `/api/records` 相同的鉴权。
+
 ## 概述
 
 API 端点为 `/api/records`，仅注册在独立的管理 listener 上，默认地址为 `127.0.0.1:8081`；DNS listener 不注册此端点。管理 listener 可通过 `-admin-address ""` 关闭。API 与 `-hijack` 开关无关：管理 listener 启用时，即使关闭劫持也可以查看和预置记录（关闭劫持时这些记录不影响查询结果）。支持以下操作：
@@ -121,7 +123,7 @@ GET /api/records?name=example.com&type=A
 **参数**：
 
 - `name` (必须) - 域名
-- `type` (必须) - DNS 记录类型 (A, AAAA, CNAME, TXT, MX)
+- `type` (必须) - DNS 记录类型（A、AAAA、CNAME、TXT、MX、NS、PTR、SRV、CAA、HTTPS、SVCB）
 
 **cURL 示例**：
 ```bash
@@ -524,6 +526,21 @@ DNS 查询日志由 `-query-log` 控制，默认 `false`。`-query-log-every` �
 - 每条记录最多 256 个值，单值最多 65535 字节（TXT 还需满足 RDATA 长度限制），整个记录库最多 10000 个值
 - 同一域名和类型内不允许重复值（包括跨 POST 追加的重复值）；CNAME 必须仅有一个目标，且不能与同名其他类型共存
 - PUT 在一次写锁内完成替换，查询不会看到中间的空记录状态
+
+新增类型的 `values` 使用以下格式：
+
+- NS、PTR：域名，例如 `ns1.example.com`
+- SRV：`<priority> <weight> <port> <target>`，例如 `10 5 443 service.example.com`
+- CAA：标准 zone-file RDATA，例如 `0 issue "letsencrypt.org"`
+- HTTPS、SVCB：标准 zone-file RDATA，例如 `1 svc.example.com. alpn="h2,h3" port="443"`；参数键必须严格递增且不能重复，priority 0 的 alias mode 不能包含参数
+
+## 导出当前配置
+
+```bash
+curl --fail --show-error http://127.0.0.1:8081/api/config --output dns_config.export.json
+```
+
+响应是可供 `-config` 重新加载的 `ConfigFile` JSON，包含当前 `dnsApi` 和所有独立记录项。导出不会合并不同 TTL 的同一 RRset；记录按名称、类型、TTL和值确定性排序。响应带有 `Cache-Control: no-store` 和下载文件名。该端点只支持 GET、OPTIONS；启用 Token 后需要相同的 `Authorization: Bearer ...` 请求头。
 
 ## 与 DNS 查询的关系
 

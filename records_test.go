@@ -125,7 +125,7 @@ func TestInvalidWritesPreserveState(t *testing.T) {
 	for _, body := range []string{
 		`{"name":"example.com","type":"A","values":["invalid"]}`,
 		`{"name":"example.com","type":"CNAME","values":["other.example"]}`,
-		`{"name":"example.com","type":"NS","values":["ns.example"]}`,
+		`{"name":"example.com","type":"NS","values":["bad..name"]}`,
 	} {
 		for _, method := range []string{http.MethodPost, http.MethodPut} {
 			w := httptest.NewRecorder()

@@ -17,9 +17,9 @@ func validateDNSRecord(record *DNSRecord) error {
 	}
 	recordType := strings.ToUpper(strings.TrimSpace(record.Type))
 	switch recordType {
-	case "A", "AAAA", "CNAME", "TXT", "MX":
+	case "A", "AAAA", "CNAME", "TXT", "MX", "NS", "PTR", "SRV", "CAA", "HTTPS", "SVCB":
 	default:
-		return fmt.Errorf("unsupported record type %q; expected A, AAAA, CNAME, TXT or MX", recordType)
+		return fmt.Errorf("unsupported record type %q; expected A, AAAA, CNAME, TXT, MX, NS, PTR, SRV, CAA, HTTPS or SVCB", recordType)
 	}
 	if record.TTL > 2147483647 {
 		return fmt.Errorf("TTL must not exceed 2147483647")
@@ -36,30 +36,7 @@ func validateDNSRecord(record *DNSRecord) error {
 		if len(value) > 65535 {
 			return fmt.Errorf("%s value %d exceeds 65535 bytes", recordType, i+1)
 		}
-		switch recordType {
-		case "A":
-			ip, parseErr := parseIP(strings.TrimSpace(value))
-			err = parseErr
-			if err == nil {
-				value = ip.String()
-			}
-		case "AAAA":
-			ip, parseErr := parseIPv6(strings.TrimSpace(value))
-			err = parseErr
-			if err == nil {
-				value = ip.String()
-			}
-		case "CNAME":
-			value, err = normalizeDomainValue(strings.ToLower(value))
-		case "TXT":
-			_, err = splitTXTValue(value)
-		case "MX":
-			preference, host, parseErr := parseMXValue(value)
-			err = parseErr
-			if err == nil {
-				value = fmt.Sprintf("%d %s", preference, strings.ToLower(host))
-			}
-		}
+		value, err = normalizeRecordValue(recordType, value)
 		if err != nil {
 			return fmt.Errorf("invalid %s value %d: %w", recordType, i+1, err)
 		}

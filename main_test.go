@@ -686,8 +686,8 @@ func TestBuildDNSResponseNoRecords(t *testing.T) {
 
 func TestBuildDNSResponseUnsupportedType(t *testing.T) {
 	dh := newTestHijacker()
-	query := makeDNSQuery("example.com", dns.TypeNS)
-	records := []DNSRecord{{Name: "example.com", Type: "NS", TTL: 300, Values: []string{"ns1.example.com"}}}
+	query := makeDNSQuery("example.com", dns.TypeSOA)
+	records := []DNSRecord{{Name: "example.com", Type: "SOA", TTL: 300, Values: []string{"ns1.example.com hostmaster.example.com 1 2 3 4 5"}}}
 
 	resp := dh.BuildDNSResponse(query, records)
 	if len(resp.Answer) != 0 {
